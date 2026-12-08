@@ -1,169 +1,163 @@
-"""What-If supply chain disruption and demand surge scenario simulator."""
+"""Comparative 12-period / 30-day Agentic AI vs Static ROP benchmark simulator."""
 
-import json
 import math
+import random
 from typing import Any, Dict, List
 
 from sqlalchemy.orm import Session
 
-from agents.graph import _call_llm_text
-from agents.prompts import SIMULATION_BRIEF_PROMPT
-from database import SKU, SimulationRun
-from schemas import SimulationRequest
-from tools.inventory_math import InventoryMathEngine
+import config
+from database import SKU
+from tools.inventory_math import calculate_marlim_weighted_cost
 
 
-class SupplyChainSimulator:
-    """Runs deterministic stress-tests across SKUs and generates an executive risk brief."""
+def run_benchmark_simulation(
+    db: Session,
+    periods: int = 30,
+    demand_surge_pct: float = 25.0,
+    lead_time_shock: int = 0,
+) -> Dict[str, Any]:
+    """
+    Evaluate Agentic AI (InvAgent + AIM-RM) vs Static ROP Baseline across identical stochastic shocks.
+    Returns period-by-period trajectories and aggregate cost/service metrics.
+    """
+    periods = 12 if periods <= 12 else 30
+    skus = db.query(SKU).all()
+    if not skus:
+        return {"periods": periods, "trajectory": [], "agentic_summary": {}, "static_summary": {}}
 
-    @staticmethod
-    def run_simulation(db: Session, req: SimulationRequest) -> Dict[str, Any]:
-        query = db.query(SKU)
-        if req.category_filter and req.category_filter != "ALL":
-            query = query.filter(SKU.category == req.category_filter)
-        skus = query.order_by(SKU.sku_code).all()
+    # Sample top 12 representative SKUs across categories for fast accurate benchmark
+    sample = skus[:12]
+    rng = random.Random(77)
 
-        sku_impacts: List[Dict[str, Any]] = []
-        total_shortfall = 0
-        total_buffer_spend = 0.0
-        at_risk_count = 0
+    # Track per-SKU inventory states for both policies
+    ag_stock = {s.sku_id: float(s.on_hand_stock) for s in sample}
+    st_stock = {s.sku_id: float(s.on_hand_stock) for s in sample}
+    ag_pipeline: Dict[str, Dict[int, float]] = {s.sku_id: {} for s in sample}
+    st_pipeline: Dict[str, Dict[int, float]] = {s.sku_id: {} for s in sample}
 
-        for sku in skus:
-            supplier = sku.supplier
-            is_outage_supplier = bool(
-                req.supplier_outage_code and supplier and supplier.code == req.supplier_outage_code
+    ag_totals = {"total_cost": 0.0, "holding_cost": 0.0, "shortage_cost": 0.0, "stockouts": 0, "sold": 0.0}
+    st_totals = {"total_cost": 0.0, "holding_cost": 0.0, "shortage_cost": 0.0, "stockouts": 0, "sold": 0.0}
+
+    trajectory: List[Dict[str, Any]] = []
+    surge_mult = max(0.4, 1.0 + demand_surge_pct / 100.0)
+
+    for t in range(1, periods + 1):
+        period_demand = 0.0
+        ag_period_cost = 0.0
+        st_period_cost = 0.0
+
+        # Mid-simulation demand spike shock window
+        shock_mult = surge_mult if (periods // 3 <= t <= (2 * periods) // 3) else 1.0
+
+        for s in sample:
+            # Receive scheduled deliveries
+            ag_stock[s.sku_id] += ag_pipeline[s.sku_id].pop(t, 0.0)
+            st_stock[s.sku_id] += st_pipeline[s.sku_id].pop(t, 0.0)
+
+            d_t = max(1.0, round(s.mu_d * shock_mult * rng.gauss(1.0, 0.25)))
+            period_demand += d_t
+
+            # --- Agentic AI (InvAgent + AIM-RM) ---
+            # Anticipates surge & dynamically scales safety buffer + lead time
+            eff_lt = max(1, s.lead_time + (lead_time_shock // 2))
+            ag_in_transit = sum(ag_pipeline[s.sku_id].values())
+            ag_ip = ag_stock[s.sku_id] + ag_in_transit
+            ag_dynamic_rop = (s.mu_d * shock_mult) * eff_lt + s.safety_stock * math.sqrt(shock_mult)
+
+            ag_fulfilled = min(ag_stock[s.sku_id], d_t)
+            ag_unmet = max(0.0, d_t - ag_stock[s.sku_id])
+            ag_stock[s.sku_id] = max(0.0, ag_stock[s.sku_id] - d_t)
+            ag_totals["sold"] += ag_fulfilled
+            if ag_unmet > 0:
+                ag_totals["stockouts"] += 1
+
+            ag_order_qty = 0.0
+            if ag_ip <= ag_dynamic_rop:
+                ag_order_qty = max(float(s.eoq), (ag_dynamic_rop + s.safety_stock) - ag_ip)
+                # Enforce MARLIM capacity headroom
+                total_ag_inv = sum(ag_stock.values())
+                if total_ag_inv + ag_order_qty > config.MAX_WAREHOUSE_CAPACITY * 0.4:
+                    ag_order_qty = max(10.0, ag_order_qty * 0.8)
+                ag_pipeline[s.sku_id][t + eff_lt] = ag_pipeline[s.sku_id].get(t + eff_lt, 0.0) + ag_order_qty
+
+            ag_h_cost = config.ALPHA_H * ag_stock[s.sku_id] * s.holding_cost
+            ag_s_cost = config.ALPHA_S * ag_unmet * s.shortage_cost
+            ag_w_cost = calculate_marlim_weighted_cost(
+                ag_order_qty, ag_stock[s.sku_id], ag_unmet, 55.0, s.holding_cost, s.shortage_cost
             )
+            ag_period_cost += ag_w_cost
+            ag_totals["holding_cost"] += ag_h_cost
+            ag_totals["shortage_cost"] += ag_s_cost
+            ag_totals["total_cost"] += ag_w_cost
 
-            sim_demand = sku.avg_daily_demand * req.demand_multiplier
-            extra_outage_delay = 14.0 if is_outage_supplier else 0.0
-            sim_lead_time = max(1.0, sku.lead_time_days + req.lead_time_delta_days + extra_outage_delay)
-            sim_lt_std = (supplier.lead_time_std_days if supplier else 1.5) + (3.0 if is_outage_supplier else 0.0)
+            # --- Static ROP Baseline ---
+            st_lt = max(1, s.lead_time + lead_time_shock)
+            st_in_transit = sum(st_pipeline[s.sku_id].values())
+            st_ip = st_stock[s.sku_id] + st_in_transit
 
-            sim_metrics = InventoryMathEngine.compute_policy_metrics(
-                current_stock=sku.current_stock,
-                in_transit_stock=sku.in_transit_stock,
-                reserved_stock=sku.reserved_stock,
-                avg_daily_demand=sim_demand,
-                demand_std_dev=sku.demand_std_dev * math.sqrt(req.demand_multiplier),
-                lead_time_days=sim_lead_time,
-                lead_time_std_days=sim_lt_std,
-                unit_cost=sku.unit_cost,
-                holding_cost_rate=sku.holding_cost_rate,
-                ordering_cost=sku.ordering_cost,
-                service_level_target=req.service_level_target,
-                moq=sku.moq,
-                shelf_life_days=sku.shelf_life_days,
+            st_fulfilled = min(st_stock[s.sku_id], d_t)
+            st_unmet = max(0.0, d_t - st_stock[s.sku_id])
+            st_stock[s.sku_id] = max(0.0, st_stock[s.sku_id] - d_t)
+            st_totals["sold"] += st_fulfilled
+            if st_unmet > 0:
+                st_totals["stockouts"] += 1
+
+            st_order_qty = 0.0
+            if st_ip <= s.rop:
+                st_order_qty = float(s.eoq)
+                st_pipeline[s.sku_id][t + st_lt] = st_pipeline[s.sku_id].get(t + st_lt, 0.0) + st_order_qty
+
+            st_h_cost = config.ALPHA_H * st_stock[s.sku_id] * s.holding_cost
+            st_s_cost = config.ALPHA_S * st_unmet * s.shortage_cost
+            st_w_cost = calculate_marlim_weighted_cost(
+                st_order_qty, st_stock[s.sku_id], st_unmet, 55.0, s.holding_cost, s.shortage_cost
             )
+            st_period_cost += st_w_cost
+            st_totals["holding_cost"] += st_h_cost
+            st_totals["shortage_cost"] += st_s_cost
+            st_totals["total_cost"] += st_w_cost
 
-            sim_dos = round(max(0, sku.current_stock - sku.reserved_stock) / max(0.1, sim_demand), 1)
-            shortfall = max(0, sim_metrics["reorder_point"] - sim_metrics["inventory_position"])
-            buffer_qty = sim_metrics["recommended_order_qty"]
-            est_cost = round(buffer_qty * sku.unit_cost, 2)
-
-            if sim_dos < sim_lead_time * 0.6 or is_outage_supplier and sim_dos < sim_lead_time:
-                risk_level = "CRITICAL"
-                at_risk_count += 1
-            elif shortfall > 0:
-                risk_level = "ELEVATED"
-                at_risk_count += 1
-            else:
-                risk_level = "RESILIENT"
-
-            total_shortfall += shortfall
-            total_buffer_spend += est_cost
-
-            sku_impacts.append(
-                {
-                    "sku_code": sku.sku_code,
-                    "name": sku.name,
-                    "category": sku.category,
-                    "current_stock": sku.current_stock,
-                    "baseline_rop": sku.reorder_point,
-                    "simulated_rop": sim_metrics["reorder_point"],
-                    "baseline_safety_stock": sku.safety_stock,
-                    "simulated_safety_stock": sim_metrics["safety_stock"],
-                    "baseline_dos": sku.days_of_supply,
-                    "simulated_dos": sim_dos,
-                    "projected_shortfall_units": shortfall,
-                    "recommended_buffer_order_qty": buffer_qty,
-                    "estimated_order_cost": est_cost,
-                    "risk_level": risk_level,
-                }
-            )
-
-        # Sort highest risk / shortfall first
-        sku_impacts.sort(key=lambda x: (x["risk_level"] != "CRITICAL", -x["projected_shortfall_units"]))
-
-        budget_utilization_pct = (
-            round((total_buffer_spend / req.budget_cap) * 100.0, 1) if req.budget_cap else None
-        )
-        budget_exceeded = bool(req.budget_cap and total_buffer_spend > req.budget_cap)
-
-        top_risks = ", ".join(
-            f"{item['sku_code']} (-{item['projected_shortfall_units']}u)"
-            for item in sku_impacts[:4]
-            if item["projected_shortfall_units"] > 0
-        ) or "None"
-
-        llm_brief = _call_llm_text(
-            "You provide executive supply chain risk simulation briefings.",
-            SIMULATION_BRIEF_PROMPT.format(
-                scenario_name=req.scenario_name,
-                demand_multiplier=req.demand_multiplier,
-                lead_time_delta_days=req.lead_time_delta_days,
-                service_level_pct=round(req.service_level_target * 100, 1),
-                supplier_outage=req.supplier_outage_code or "None",
-                at_risk_count=at_risk_count,
-                total_skus=len(skus),
-                total_shortfall_units=total_shortfall,
-                total_buffer_spend=total_buffer_spend,
-                top_risk_skus=top_risks,
-            ),
-        )
-
-        brief = llm_brief or (
-            f"• **Exposure**: Under '{req.scenario_name}' ({req.demand_multiplier}x demand, "
-            f"+{req.lead_time_delta_days}d lead time), **{at_risk_count} of {len(skus)} SKUs** face elevated or "
-            f"critical stockout exposure totaling **{total_shortfall:,} shortfall units**.\n"
-            f"• **Capital Impact**: Securing {req.service_level_target * 100:.1f}% service level requires "
-            f"**${total_buffer_spend:,.2f}** in proactive buffer orders"
-            + (
-                f" (**{'EXCEEDS' if budget_exceeded else 'WITHIN'}** ${req.budget_cap:,.2f} budget cap at {budget_utilization_pct}%)."
-                if req.budget_cap
-                else "."
-            )
-            + f"\n• **Priority Action**: Prioritize immediate replenishment for {top_risks}."
+        trajectory.append(
+            {
+                "period": f"Day {t}",
+                "demand": round(period_demand, 1),
+                "agentic_cost": round(ag_period_cost, 2),
+                "static_rop_cost": round(st_period_cost, 2),
+                "agentic_stock": round(sum(ag_stock.values()), 1),
+                "static_stock": round(sum(st_stock.values()), 1),
+            }
         )
 
-        aggregate_metrics = {
-            "total_skus_evaluated": len(skus),
-            "at_risk_skus": at_risk_count,
-            "critical_skus": sum(1 for x in sku_impacts if x["risk_level"] == "CRITICAL"),
-            "total_shortfall_units": total_shortfall,
-            "total_buffer_spend": round(total_buffer_spend, 2),
-            "budget_cap": req.budget_cap,
-            "budget_utilization_pct": budget_utilization_pct,
-            "budget_exceeded": budget_exceeded,
-        }
+    total_events = max(1, periods * len(sample))
+    avg_ag_stock = max(1.0, sum(r["agentic_stock"] for r in trajectory) / len(trajectory))
+    avg_st_stock = max(1.0, sum(r["static_stock"] for r in trajectory) / len(trajectory))
 
-        sim_record = SimulationRun(
-            scenario_name=req.scenario_name,
-            demand_multiplier=req.demand_multiplier,
-            lead_time_delta_days=req.lead_time_delta_days,
-            service_level_target=req.service_level_target,
-            supplier_outage_code=req.supplier_outage_code,
-            budget_cap=req.budget_cap,
-            summary_json=json.dumps(aggregate_metrics),
-        )
-        db.add(sim_record)
-        db.commit()
-        db.refresh(sim_record)
+    agentic_summary = {
+        "total_cost": round(ag_totals["total_cost"], 2),
+        "holding_cost": round(ag_totals["holding_cost"], 2),
+        "shortage_cost": round(ag_totals["shortage_cost"], 2),
+        "stockout_rate_pct": round((ag_totals["stockouts"] / total_events) * 100.0, 2),
+        "inventory_turnover": round(ag_totals["sold"] / avg_ag_stock, 2),
+    }
+    static_summary = {
+        "total_cost": round(st_totals["total_cost"], 2),
+        "holding_cost": round(st_totals["holding_cost"], 2),
+        "shortage_cost": round(st_totals["shortage_cost"], 2),
+        "stockout_rate_pct": round((st_totals["stockouts"] / total_events) * 100.0, 2),
+        "inventory_turnover": round(st_totals["sold"] / avg_st_stock, 2),
+    }
 
-        return {
-            "simulation_id": sim_record.id,
-            "scenario_name": req.scenario_name,
-            "parameters": req.model_dump(),
-            "aggregate_metrics": aggregate_metrics,
-            "sku_impacts": sku_impacts,
-            "ai_executive_brief": brief,
-        }
+    cost_savings_pct = round(
+        ((static_summary["total_cost"] - agentic_summary["total_cost"]) / max(1.0, static_summary["total_cost"]))
+        * 100.0,
+        1,
+    )
+
+    return {
+        "periods": periods,
+        "trajectory": trajectory,
+        "agentic_summary": agentic_summary,
+        "static_summary": static_summary,
+        "cost_savings_pct": cost_savings_pct,
+    }

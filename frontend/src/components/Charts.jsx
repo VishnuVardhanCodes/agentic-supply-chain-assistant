@@ -1,152 +1,100 @@
 import React from 'react';
 import {
-  Area,
-  AreaChart,
   Bar,
   BarChart,
   CartesianGrid,
-  Cell,
-  ComposedChart,
   Legend,
   Line,
-  Pie,
-  PieChart,
+  LineChart,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from 'recharts';
 
-export function DemandTrendChart({ data = [] }) {
-  return (
-    <div className="h-64 w-full">
-      <ResponsiveContainer width="100%" height="100%">
-        <AreaChart data={data} margin={{ top: 10, right: 16, left: -12, bottom: 0 }}>
-          <defs>
-            <linearGradient id="demandGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="5%" stopColor="#6366f1" stopOpacity={0.35} />
-              <stop offset="95%" stopColor="#6366f1" stopOpacity={0.02} />
-            </linearGradient>
-          </defs>
-          <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-          <XAxis dataKey="date" tick={{ fontSize: 11, fill: '#64748b' }} />
-          <YAxis tick={{ fontSize: 11, fill: '#64748b' }} />
-          <Tooltip
-            contentStyle={{ borderRadius: '0.5rem', borderColor: '#e2e8f0', fontSize: '12px' }}
-          />
-          <Legend wrapperStyle={{ fontSize: '12px' }} />
-          <Area
-            type="monotone"
-            dataKey="total_units_sold"
-            name="Units Sold"
-            stroke="#4f46e5"
-            strokeWidth={2}
-            fill="url(#demandGrad)"
-          />
-          <Line
-            type="monotone"
-            dataKey="avg_target"
-            name="Baseline Daily Run-Rate"
-            stroke="#10b981"
-            strokeWidth={2}
-            strokeDasharray="4 4"
-            dot={false}
-          />
-        </AreaChart>
-      </ResponsiveContainer>
-    </div>
-  );
-}
+const TOOLTIP_STYLE = {
+  borderRadius: '10px',
+  border: '1px solid #e2e8f0',
+  boxShadow: '0 8px 20px rgba(15, 23, 42, 0.08)',
+  fontFamily: 'Poppins, sans-serif',
+  fontSize: '12px',
+};
 
-export function StockStatusPieChart({ data = [] }) {
-  return (
-    <div className="h-64 w-full">
-      <ResponsiveContainer width="100%" height="100%">
-        <PieChart>
-          <Pie
-            data={data}
-            dataKey="value"
-            nameKey="name"
-            cx="50%"
-            cy="50%"
-            innerRadius={52}
-            outerRadius={82}
-            paddingAngle={3}
-          >
-            {data.map((entry, idx) => (
-              <Cell key={idx} fill={entry.color || '#6366f1'} />
-            ))}
-          </Pie>
-          <Tooltip
-            contentStyle={{ borderRadius: '0.5rem', borderColor: '#e2e8f0', fontSize: '12px' }}
-          />
-          <Legend wrapperStyle={{ fontSize: '12px' }} />
-        </PieChart>
-      </ResponsiveContainer>
-    </div>
-  );
-}
+export function StockVsROPChart({ skus = [] }) {
+  const chartData = skus.slice(0, 14).map((s) => ({
+    sku_id: s.sku_id,
+    on_hand_stock: s.on_hand_stock,
+    rop: s.rop,
+    safety_stock: s.safety_stock,
+  }));
 
-export function CategoryValueBarChart({ data = [] }) {
   return (
-    <div className="h-64 w-full">
+    <div className="h-72 w-full">
       <ResponsiveContainer width="100%" height="100%">
-        <BarChart data={data} margin={{ top: 10, right: 16, left: 0, bottom: 0 }}>
+        <BarChart data={chartData} margin={{ top: 10, right: 12, left: -12, bottom: 0 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-          <XAxis dataKey="category" tick={{ fontSize: 11, fill: '#64748b' }} />
-          <YAxis
-            tick={{ fontSize: 11, fill: '#64748b' }}
-            tickFormatter={(v) => `$${(v / 1000).toFixed(0)}k`}
-          />
-          <Tooltip
-            formatter={(val) => [`$${Number(val).toLocaleString()}`, 'Inventory Value']}
-            contentStyle={{ borderRadius: '0.5rem', borderColor: '#e2e8f0', fontSize: '12px' }}
-          />
-          <Bar dataKey="value" name="Inventory Value" fill="#4f46e5" radius={[6, 6, 0, 0]} />
+          <XAxis dataKey="sku_id" tick={{ fontSize: 11, fill: '#64748b', fontFamily: 'Poppins' }} />
+          <YAxis tick={{ fontSize: 11, fill: '#64748b', fontFamily: 'Poppins' }} />
+          <Tooltip contentStyle={TOOLTIP_STYLE} />
+          <Legend wrapperStyle={{ fontSize: '12px', fontFamily: 'Poppins' }} />
+          <Bar dataKey="on_hand_stock" name="On-Hand Stock" fill="#4f46e5" radius={[4, 4, 0, 0]} />
+          <Bar dataKey="rop" name="Reorder Point (ROP)" fill="#f59e0b" radius={[4, 4, 0, 0]} />
+          <Bar dataKey="safety_stock" name="Safety Stock (SS)" fill="#10b981" radius={[4, 4, 0, 0]} />
         </BarChart>
       </ResponsiveContainer>
     </div>
   );
 }
 
-export function SKUForecastChart({ data = [] }) {
+export function CostBreakdownChart({ categoryCosts = [] }) {
   return (
-    <div className="h-64 w-full">
+    <div className="h-72 w-full">
       <ResponsiveContainer width="100%" height="100%">
-        <ComposedChart data={data} margin={{ top: 10, right: 16, left: -12, bottom: 0 }}>
+        <BarChart data={categoryCosts} margin={{ top: 10, right: 12, left: 0, bottom: 0 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-          <XAxis dataKey="date" tick={{ fontSize: 10, fill: '#64748b' }} minTickGap={18} />
-          <YAxis tick={{ fontSize: 11, fill: '#64748b' }} />
+          <XAxis dataKey="category" tick={{ fontSize: 11, fill: '#64748b', fontFamily: 'Poppins' }} />
+          <YAxis tick={{ fontSize: 11, fill: '#64748b', fontFamily: 'Poppins' }} />
           <Tooltip
-            contentStyle={{ borderRadius: '0.5rem', borderColor: '#e2e8f0', fontSize: '12px' }}
+            formatter={(val) => [`$${Number(val).toLocaleString()}`, undefined]}
+            contentStyle={TOOLTIP_STYLE}
           />
-          <Legend wrapperStyle={{ fontSize: '12px' }} />
-          <Area
-            type="monotone"
-            dataKey="upper_bound"
-            name="95% Upper CI"
-            stroke="none"
-            fill="#c7d2fe"
-            fillOpacity={0.45}
-          />
+          <Legend wrapperStyle={{ fontSize: '12px', fontFamily: 'Poppins' }} />
+          <Bar dataKey="holding_cost" name="Holding Cost ($)" fill="#6366f1" radius={[4, 4, 0, 0]} />
+          <Bar dataKey="shortage_exposure" name="Shortage Exposure ($)" fill="#ef4444" radius={[4, 4, 0, 0]} />
+        </BarChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+export function BenchmarkTrajectoryChart({ trajectory = [] }) {
+  return (
+    <div className="h-72 w-full">
+      <ResponsiveContainer width="100%" height="100%">
+        <LineChart data={trajectory} margin={{ top: 10, right: 16, left: 0, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+          <XAxis dataKey="period" tick={{ fontSize: 11, fill: '#64748b', fontFamily: 'Poppins' }} minTickGap={16} />
+          <YAxis tick={{ fontSize: 11, fill: '#64748b', fontFamily: 'Poppins' }} />
+          <Tooltip contentStyle={TOOLTIP_STYLE} />
+          <Legend wrapperStyle={{ fontSize: '12px', fontFamily: 'Poppins' }} />
           <Line
             type="monotone"
-            dataKey="actual"
-            name="Actual Sales"
-            stroke="#0f172a"
-            strokeWidth={2}
-            dot={false}
-          />
-          <Line
-            type="monotone"
-            dataKey="forecast"
-            name="Holt-Winters Forecast"
+            dataKey="agentic_cost"
+            name="Agentic AI MARLIM Cost ($)"
             stroke="#4f46e5"
-            strokeWidth={2}
-            strokeDasharray="4 3"
+            strokeWidth={2.5}
             dot={false}
           />
-        </ComposedChart>
+          <Line
+            type="monotone"
+            dataKey="static_rop_cost"
+            name="Static ROP Baseline Cost ($)"
+            stroke="#ef4444"
+            strokeWidth={2}
+            strokeDasharray="4 4"
+            dot={false}
+          />
+        </LineChart>
       </ResponsiveContainer>
     </div>
   );

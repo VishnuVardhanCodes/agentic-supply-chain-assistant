@@ -1,154 +1,171 @@
-"""Persistent semantic vector memory for supply chain incidents, PO rationales, and notes."""
+"""ChromaDB-backed persistent 5D state vector memory for MARLIM/InvAgent retrieval."""
 
-import json
 import math
-import re
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Dict, List
+import random
+from typing import Any, Dict, List, Sequence
 
-import numpy as np
+import chromadb
 
-from config import get_settings
+import config
 
 
-class SupplyChainVectorMemory:
-    """Zero-dependency persistent vector store using hashed n-gram embeddings + cosine similarity."""
+class InventoryVectorMemory:
+    """Stores 5D numeric state vectors [on_hand, backlog, upstream_backlog, lead_time, incoming]."""
 
-    DIM = 256
+    COLLECTION_NAME = "inventory_state_episodes"
 
-    def __init__(self, store_path: str | None = None) -> None:
-        settings = get_settings()
-        self.path = Path(store_path or settings.VECTOR_MEMORY_PATH)
-        self.records: List[Dict[str, Any]] = []
-        self._load()
-
-    def _load(self) -> None:
-        if self.path.exists():
-            try:
-                data = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(data, list):
-                    self.records = data
-            except (json.JSONDecodeError, OSError):
-                self.records = []
-
-    def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.records, indent=2), encoding="utf-8")
-
-    @classmethod
-    def _embed(cls, text: str) -> List[float]:
-        """Create a deterministic normalized feature vector from word + char trigrams."""
-        vec = np.zeros(cls.DIM, dtype=float)
-        tokens = re.findall(r"[a-z0-9_-]+", text.lower())
-        features: List[str] = []
-        for tok in tokens:
-            features.append(tok)
-            if len(tok) >= 3:
-                for i in range(len(tok) - 2):
-                    features.append(tok[i : i + 3])
-
-        for feat in features:
-            idx = hash(feat) % cls.DIM
-            vec[idx] += 1.0
-
-        norm = float(np.linalg.norm(vec))
-        if norm > 0:
-            vec /= norm
-        return [round(float(x), 5) for x in vec]
+    def __init__(self, persist_dir: str | None = None) -> None:
+        self.persist_dir = persist_dir or config.resolve_chroma_dir()
+        self.client = chromadb.PersistentClient(path=self.persist_dir)
+        self.collection = self.client.get_or_create_collection(
+            name=self.COLLECTION_NAME,
+            metadata={"hnsw:space": "l2"},
+        )
+        self.seed_baseline_episodes_if_empty()
 
     @staticmethod
-    def _cosine(a: List[float], b: List[float]) -> float:
-        dot = sum(x * y for x, y in zip(a, b))
-        na = math.sqrt(sum(x * x for x in a))
-        nb = math.sqrt(sum(y * y for y in b))
-        if na == 0 or nb == 0:
-            return 0.0
-        return dot / (na * nb)
+    def _normalize_vec(state_vec: Sequence[float]) -> List[float]:
+        vec = [float(x) for x in state_vec[:5]]
+        while len(vec) < 5:
+            vec.append(0.0)
+        return vec
 
-    def add_memory(
+    def add_episode(
         self,
-        text: str,
-        category: str = "decision",
-        sku_code: str | None = None,
-        metadata: Dict[str, Any] | None = None,
-    ) -> Dict[str, Any]:
-        """Store a new supply chain memory entry with its embedding."""
-        entry = {
-            "id": f"mem_{len(self.records) + 1}_{int(datetime.now(timezone.utc).timestamp())}",
-            "text": text,
-            "category": category,
-            "sku_code": sku_code,
-            "metadata": metadata or {},
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "embedding": self._embed(text),
-        }
-        self.records.append(entry)
-        # Keep store bounded to latest 500 entries for fast lookup
-        if len(self.records) > 500:
-            self.records = self.records[-500:]
-        self._save()
-        return {k: v for k, v in entry.items() if k != "embedding"}
-
-    def search(self, query: str, top_k: int = 4, sku_code: str | None = None) -> List[Dict[str, Any]]:
-        """Retrieve top-k semantically relevant past supply chain memories."""
-        if not self.records:
-            return []
-
-        q_vec = self._embed(query)
-        scored: List[tuple[float, Dict[str, Any]]] = []
-        query_lower = query.lower()
-
-        for rec in self.records:
-            sim = self._cosine(q_vec, rec.get("embedding", []))
-            if sku_code and rec.get("sku_code") == sku_code:
-                sim += 0.25
-            elif rec.get("sku_code") and rec["sku_code"].lower() in query_lower:
-                sim += 0.25
-            scored.append((sim, rec))
-
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        results: List[Dict[str, Any]] = []
-        for score, rec in scored[:top_k]:
-            if score <= 0.05 and len(results) > 0:
-                continue
-            results.append(
+        episode_id: str,
+        state_vec: Sequence[float],
+        action: int,
+        reward: float,
+        rationale: str,
+        sku_id: str = "GENERIC",
+    ) -> None:
+        """Persist a single 5D inventory state episode into ChromaDB."""
+        vec = self._normalize_vec(state_vec)
+        self.collection.upsert(
+            ids=[episode_id],
+            embeddings=[vec],
+            documents=[rationale],
+            metadatas=[
                 {
-                    "id": rec["id"],
-                    "text": rec["text"],
-                    "category": rec["category"],
-                    "sku_code": rec.get("sku_code"),
-                    "score": round(float(score), 3),
-                    "created_at": rec["created_at"],
+                    "sku_id": sku_id,
+                    "action": int(action),
+                    "reward": round(float(reward), 2),
+                    "rationale": rationale,
+                    "on_hand": vec[0],
+                    "backlog": vec[1],
+                    "upstream_backlog": vec[2],
+                    "lead_time": vec[3],
+                    "incoming": vec[4],
+                }
+            ],
+        )
+
+    def seed_baseline_episodes_if_empty(self) -> None:
+        """Auto-seed 100 baseline historical inventory episodes when collection is empty."""
+        if self.collection.count() > 0:
+            return
+
+        rng = random.Random(2026)
+        ids: List[str] = []
+        embeddings: List[List[float]] = []
+        documents: List[str] = []
+        metadatas: List[Dict[str, Any]] = []
+
+        for idx in range(1, 101):
+            on_hand = float(rng.randint(0, 180))
+            backlog = float(rng.randint(0, 35) if on_hand < 45 else 0)
+            upstream_backlog = float(rng.randint(0, 25))
+            lead_time = float(rng.randint(2, 14))
+            incoming = float(rng.randint(0, 80))
+
+            # Optimal heuristic action based on state
+            target_level = 45.0 + lead_time * 12.0 + backlog * 1.4
+            action = max(0, int(round(max(0.0, target_level - on_hand - incoming))))
+            # Simulated negative MARLIM cost as reward
+            est_holding = max(0.0, on_hand + action - 40.0) * 1.5
+            est_shortage = max(0.0, backlog - on_hand) * 14.0
+            reward = -round(0.25 * (25.0 if action > 0 else 0.0) + 0.25 * est_holding + 0.50 * est_shortage, 2)
+
+            rationale = (
+                f"Historical episode #{idx}: on_hand={int(on_hand)}, backlog={int(backlog)}, "
+                f"LT={int(lead_time)}d, incoming={int(incoming)} -> ordered {action}u (reward={reward})."
+            )
+
+            ids.append(f"ep_{idx:03d}")
+            embeddings.append([on_hand, backlog, upstream_backlog, lead_time, incoming])
+            documents.append(rationale)
+            metadatas.append(
+                {
+                    "sku_id": f"HIST-{(idx % 50) + 1:03d}",
+                    "action": action,
+                    "reward": reward,
+                    "rationale": rationale,
+                    "on_hand": on_hand,
+                    "backlog": backlog,
+                    "upstream_backlog": upstream_backlog,
+                    "lead_time": lead_time,
+                    "incoming": incoming,
                 }
             )
-        return results
 
-    def seed_defaults_if_empty(self) -> None:
-        """Populate baseline operational memories if the store is currently empty."""
-        if self.records:
-            return
-        defaults = [
-            (
-                "Q4 holiday surge historically raises Consumer Electronics and Smart Home demand by 35-45% across US-East-DC.",
-                "seasonal_insight",
-                None,
-            ),
-            (
-                "Shenzhen Apex Components experiences 4-7 day customs clearance delays during typhoon season and Lunar New Year.",
-                "supplier_risk",
-                "SKU-EL-101",
-            ),
-            (
-                "Perishable Cold-Chain consumables require capping replenishment orders at 75% of shelf-life demand to prevent spoilage write-offs.",
-                "policy_rule",
-                "SKU-CC-401",
-            ),
-            (
-                "High-value purchase orders above $5,000 require explicit Human-in-the-Loop (HITL) sign-off before ERP release.",
-                "governance",
-                None,
-            ),
-        ]
-        for text, cat, sku in defaults:
-            self.add_memory(text=text, category=cat, sku_code=sku)
+        self.collection.upsert(
+            ids=ids,
+            embeddings=embeddings,
+            documents=documents,
+            metadatas=metadatas,
+        )
+
+    def retrieve_similar(
+        self,
+        state_vec: Sequence[float],
+        k: int = 6,
+        tau: float = 50.0,
+    ) -> List[Dict[str, Any]]:
+        """
+        Retrieve top-k nearest neighbor episodes sorted by Euclidean distance.
+        Computes similarity weight exp(-distance / tau) for MARLIM policy guidance.
+        """
+        count = self.collection.count()
+        if count == 0:
+            return []
+
+        vec = self._normalize_vec(state_vec)
+        n_results = min(max(1, k), count)
+        res = self.collection.query(
+            query_embeddings=[vec],
+            n_results=n_results,
+            include=["metadatas", "documents", "distances"],
+        )
+
+        ids_list = (res.get("ids") or [[]])[0]
+        dists = (res.get("distances") or [[]])[0]
+        metas = (res.get("metadatas") or [[]])[0]
+        docs = (res.get("documents") or [[]])[0]
+
+        episodes: List[Dict[str, Any]] = []
+        for ep_id, sq_dist, meta, doc in zip(ids_list, dists, metas, docs):
+            # Chroma l2 returns squared L2 distance; take sqrt for true Euclidean distance
+            euclid_dist = round(math.sqrt(max(0.0, float(sq_dist))), 3)
+            weight = round(math.exp(-euclid_dist / max(1e-6, float(tau))), 4)
+            episodes.append(
+                {
+                    "episode_id": ep_id,
+                    "distance": euclid_dist,
+                    "similarity_weight": weight,
+                    "within_tau": euclid_dist <= tau,
+                    "sku_id": meta.get("sku_id", "HIST"),
+                    "action": int(meta.get("action", 0)),
+                    "reward": float(meta.get("reward", 0.0)),
+                    "rationale": meta.get("rationale") or doc,
+                    "state_vector": [
+                        float(meta.get("on_hand", 0.0)),
+                        float(meta.get("backlog", 0.0)),
+                        float(meta.get("upstream_backlog", 0.0)),
+                        float(meta.get("lead_time", 1.0)),
+                        float(meta.get("incoming", 0.0)),
+                    ],
+                }
+            )
+
+        episodes.sort(key=lambda item: item["distance"])
+        return episodes

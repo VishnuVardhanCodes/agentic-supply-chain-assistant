@@ -1,42 +1,70 @@
-"""LangGraph multi-agent orchestration pipeline and grounded AI Copilot."""
+"""LangGraph 4-agent replenishment orchestration with Groq LLM + deterministic fallback."""
 
 import json
+import math
+import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from langgraph.graph import END, START, StateGraph
 from sqlalchemy.orm import Session
 
-from agents.prompts import COPILOT_SYSTEM_PROMPT, PROCUREMENT_RATIONALE_PROMPT
-from agents.state import AgentStepLog, ProposedOrderItem, SupplyChainAgentState
-from config import get_settings
-from database import AgentLog, PurchaseOrder, SKU, SalesRecord, Supplier
-from tools.forecaster import DemandForecaster
-from tools.inventory_math import InventoryMathEngine
-from tools.validator import DataValidator
-from tools.vector_memory import SupplyChainVectorMemory
+import config
+from agents.prompts import COPILOT_SYSTEM_PROMPT, OPTIMIZE_ROA_PROMPT
+from agents.state import SupplyChainState
+from database import AgentLog, PurchaseOrder, SKU, SalesHistory, Supplier
+from tools.forecaster import forecast_sku_demand
+from tools.inventory_math import (
+    allocate_marlim_warehouse_capacity,
+    calculate_eoq,
+    calculate_marlim_weighted_cost,
+    calculate_reorder_point,
+    calculate_safety_stock,
+)
+from tools.vector_memory import InventoryVectorMemory
 
 
-def _call_llm_text(system_prompt: str, user_prompt: str) -> Optional[str]:
-    """Invoke OpenAI-compatible chat model when configured; otherwise return None cleanly."""
-    settings = get_settings()
-    if not settings.has_llm_key:
+def _invoke_groq_json(prompt: str) -> Optional[Dict[str, Any]]:
+    """Call ChatGroq llama-3.3-70b-versatile with strict JSON extraction; return None on failure."""
+    if not config.has_valid_groq_key():
+        return None
+    try:
+        from langchain_groq import ChatGroq
+
+        llm = ChatGroq(
+            model=config.GROQ_MODEL,
+            temperature=0.1,
+            api_key=config.GROQ_API_KEY,
+            timeout=15,
+        )
+        response = llm.invoke(prompt)
+        raw_text = str(response.content).strip()
+        match = re.search(r"\{.*\}", raw_text, re.DOTALL)
+        if not match:
+            return None
+        parsed = json.loads(match.group(0))
+        if isinstance(parsed, dict) and "order_quantity" in parsed:
+            return parsed
+        return None
+    except Exception:
+        return None
+
+
+def invoke_groq_chat(system_prompt: str, user_prompt: str) -> Optional[str]:
+    """Call ChatGroq for conversational Copilot; return None gracefully if unavailable."""
+    if not config.has_valid_groq_key():
         return None
     try:
         from langchain_core.messages import HumanMessage, SystemMessage
-        from langchain_openai import ChatOpenAI
+        from langchain_groq import ChatGroq
 
-        kwargs: Dict[str, Any] = {
-            "model": settings.OPENAI_MODEL,
-            "api_key": settings.OPENAI_API_KEY,
-            "temperature": 0.2,
-            "timeout": 15,
-        }
-        if settings.OPENAI_BASE_URL:
-            kwargs["base_url"] = settings.OPENAI_BASE_URL
-
-        llm = ChatOpenAI(**kwargs)
+        llm = ChatGroq(
+            model=config.GROQ_MODEL,
+            temperature=0.1,
+            api_key=config.GROQ_API_KEY,
+            timeout=15,
+        )
         resp = llm.invoke([SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)])
         content = str(resp.content).strip()
         return content or None
@@ -44,631 +72,505 @@ def _call_llm_text(system_prompt: str, user_prompt: str) -> Optional[str]:
         return None
 
 
-class SupplyChainAgentOrchestrator:
-    """Four-node LangGraph workflow: DataAuditor -> Forecaster -> Optimizer -> Strategist."""
+class SupplyChainWorkflow:
+    """Four-node LangGraph workflow: monitor_ima -> forecast_dfa -> optimize_roa -> procure_spa."""
 
     def __init__(self) -> None:
-        self.memory = SupplyChainVectorMemory()
-        self.memory.seed_defaults_if_empty()
-        self.settings = get_settings()
-        self.graph = self._build_graph()
+        self.memory = InventoryVectorMemory()
+        self.graph = self._compile_graph()
 
-    def _build_graph(self):
-        builder = StateGraph(SupplyChainAgentState)
-        builder.add_node("data_auditor", self._node_data_auditor)
-        builder.add_node("demand_forecaster", self._node_demand_forecaster)
-        builder.add_node("inventory_optimizer", self._node_inventory_optimizer)
-        builder.add_node("procurement_strategist", self._node_procurement_strategist)
+    def _compile_graph(self):
+        builder = StateGraph(SupplyChainState)
+        builder.add_node("monitor_ima", self._node_monitor_ima)
+        builder.add_node("forecast_dfa", self._node_forecast_dfa)
+        builder.add_node("optimize_roa", self._node_optimize_roa)
+        builder.add_node("procure_spa", self._node_procure_spa)
 
-        builder.add_edge(START, "data_auditor")
-        builder.add_edge("data_auditor", "demand_forecaster")
-        builder.add_edge("demand_forecaster", "inventory_optimizer")
-        builder.add_edge("inventory_optimizer", "procurement_strategist")
-        builder.add_edge("procurement_strategist", END)
+        builder.add_edge(START, "monitor_ima")
+        builder.add_edge("monitor_ima", "forecast_dfa")
+        builder.add_edge("forecast_dfa", "optimize_roa")
+        builder.add_edge("optimize_roa", "procure_spa")
+        builder.add_edge("procure_spa", END)
         return builder.compile()
 
-    def _node_data_auditor(self, state: SupplyChainAgentState) -> Dict[str, Any]:
-        validation_results: Dict[str, Dict[str, Any]] = {}
-        logs: List[AgentStepLog] = list(state.get("logs", []))
-        anomalies = 0
+    def _node_monitor_ima(self, state: SupplyChainState) -> Dict[str, Any]:
+        logs = list(state.get("agent_logs", []))
+        disruption = state.get("disruption_context") or {}
+        cat_filter = disruption.get("category")
 
-        for item in state["sku_inputs"]:
-            sku_code = item["sku_code"]
-            record_check = DataValidator.validate_sku_record(item)
-            series_check = DataValidator.inspect_demand_series(
-                item.get("units_sold", []), item.get("stockout_flags", [])
-            )
+        flagged: List[Dict[str, Any]] = []
+        updated_skus: List[Dict[str, Any]] = []
 
-            sku_anomalies = len(record_check["issues"]) + len(record_check["warnings"]) + series_check["anomaly_count"]
-            if series_check["stockout_days"] > 0:
-                sku_anomalies += 1
+        for sku in state["all_skus"]:
+            if cat_filter and cat_filter != "ALL" and sku["category"] != cat_filter:
+                updated_skus.append(sku)
+                continue
 
-            anomalies += sku_anomalies
-            validation_results[sku_code] = {
-                "record_check": record_check,
-                "series_check": series_check,
-            }
+            ip = sku["on_hand_stock"] + sku["incoming_stock"] - sku["backlog"]
+            rop = sku["rop"]
+            ss = sku["safety_stock"]
 
-            if not record_check["is_valid"] or record_check["warnings"]:
-                logs.append(
-                    {
-                        "agent_name": "DataAuditorAgent",
-                        "step": "validate_sku",
-                        "severity": "WARN" if record_check["is_valid"] else "ERROR",
-                        "sku_code": sku_code,
-                        "message": f"Audit flagged {sku_code}: {'; '.join(record_check['issues'] + record_check['warnings'])}",
-                        "details": {"quality_score": series_check["quality_score"]},
-                    }
-                )
-            elif series_check["stockout_days"] > 0 or series_check["anomaly_count"] > 2:
-                logs.append(
-                    {
-                        "agent_name": "DataAuditorAgent",
-                        "step": "clean_demand",
-                        "severity": "INFO",
-                        "sku_code": sku_code,
-                        "message": (
-                            f"Imputed {series_check['stockout_days']} censored stockout days & flagged "
-                            f"{series_check['anomaly_count']} demand spikes for {sku_code}."
-                        ),
-                        "details": {"quality_score": series_check["quality_score"]},
-                    }
-                )
+            if sku["on_hand_stock"] <= ss or ip <= ss * 1.1:
+                sku["status"] = "CRITICAL"
+            elif ip <= rop:
+                sku["status"] = "LOW_STOCK"
+            else:
+                sku["status"] = "HEALTHY"
+
+            updated_skus.append(sku)
+            if ip <= rop or sku["status"] in ("CRITICAL", "LOW_STOCK"):
+                flagged.append({**sku, "inventory_position": ip})
 
         logs.append(
             {
-                "agent_name": "DataAuditorAgent",
-                "step": "audit_complete",
-                "severity": "INFO",
-                "sku_code": None,
-                "message": f"Completed data quality audit across {len(state['sku_inputs'])} SKUs ({anomalies} signals detected).",
-                "details": {"anomalies_detected": anomalies},
+                "agent_name": "InventoryMonitoringAgent (IMA)",
+                "sku_id": None,
+                "message": (
+                    f"Scanned {len(updated_skus)} SKUs; flagged {len(flagged)} SKUs where Inventory Position <= ROP."
+                ),
             }
         )
+        return {"all_skus": updated_skus, "flagged_skus": flagged, "agent_logs": logs}
 
+    def _node_forecast_dfa(self, state: SupplyChainState) -> Dict[str, Any]:
+        logs = list(state.get("agent_logs", []))
+        disruption = state.get("disruption_context") or {}
+        surge_pct = float(disruption.get("demand_surge_pct", 0.0))
+        surge_mult = max(0.3, 1.0 + surge_pct / 100.0)
+
+        forecast_updates: Dict[str, Dict[str, Any]] = {}
+        updated_flagged: List[Dict[str, Any]] = []
+
+        for sku in state["flagged_skus"]:
+            fc = forecast_sku_demand(sku.get("recent_sales", []), horizon=7)
+            adj_mu_d = round(fc["mu_d"] * surge_mult, 2)
+            adj_sigma_d = round(fc["sigma_d"] * math.sqrt(surge_mult), 2)
+            ss = calculate_safety_stock(adj_sigma_d, sku["lead_time"], z=config.DEFAULT_Z)
+            rop = calculate_reorder_point(adj_mu_d, sku["lead_time"], ss)
+            eoq = calculate_eoq(adj_mu_d * 365.0, ordering_cost=55.0, holding_cost=sku["holding_cost"])
+
+            sku_updated = {
+                **sku,
+                "mu_d": adj_mu_d,
+                "sigma_d": adj_sigma_d,
+                "safety_stock": ss,
+                "rop": rop,
+                "eoq": eoq,
+                "lead_time_demand": round(adj_mu_d * sku["lead_time"], 2),
+                "surge_mult": surge_mult,
+            }
+            updated_flagged.append(sku_updated)
+            forecast_updates[sku["sku_id"]] = sku_updated
+
+        logs.append(
+            {
+                "agent_name": "DemandForecastingAgent (DFA)",
+                "sku_id": None,
+                "message": (
+                    f"Confirmed lead-time demand & Exponential Smoothing parameters for {len(updated_flagged)} flagged SKUs "
+                    f"(surge multiplier: {surge_mult:.2f}x)."
+                ),
+            }
+        )
         return {
-            "validation_results": validation_results,
-            "anomalies_detected": anomalies,
-            "logs": logs,
+            "flagged_skus": updated_flagged,
+            "forecast_updates": forecast_updates,
+            "agent_logs": logs,
         }
 
-    def _node_demand_forecaster(self, state: SupplyChainAgentState) -> Dict[str, Any]:
-        forecast_results: Dict[str, Dict[str, Any]] = {}
-        logs: List[AgentStepLog] = list(state.get("logs", []))
+    def _node_optimize_roa(self, state: SupplyChainState) -> Dict[str, Any]:
+        logs = list(state.get("agent_logs", []))
+        proposed: List[Dict[str, Any]] = []
 
-        rising_skus: List[str] = []
-        for item in state["sku_inputs"]:
-            sku_code = item["sku_code"]
-            cleaned_series = state["validation_results"][sku_code]["series_check"]["cleaned_series"]
-            fc = DemandForecaster.forecast_demand(
-                dates=item.get("dates", []),
-                demand_series=cleaned_series or item.get("units_sold", []),
-                horizon_days=30,
+        total_current_stock = sum(int(s["on_hand_stock"]) for s in state["all_skus"])
+        total_incoming = sum(int(s["incoming_stock"]) for s in state["all_skus"])
+
+        for sku in state["flagged_skus"]:
+            ip = sku["on_hand_stock"] + sku["incoming_stock"] - sku["backlog"]
+            state_vec = [
+                float(sku["on_hand_stock"]),
+                float(sku["backlog"]),
+                0.0,
+                float(sku["lead_time"]),
+                float(sku["incoming_stock"]),
+            ]
+            episodes = self.memory.retrieve_similar(state_vec, k=6, tau=50.0)
+            episodes_text = "\n".join(
+                f"- {ep['episode_id']} (dist={ep['distance']}): ordered {ep['action']}u, reward={ep['reward']}"
+                for ep in episodes
             )
-            forecast_results[sku_code] = fc
-            if fc["trend_direction"] == "RISING":
-                rising_skus.append(sku_code)
 
-        logs.append(
-            {
-                "agent_name": "DemandForecasterAgent",
-                "step": "forecast_30d",
-                "severity": "INFO",
-                "sku_code": None,
-                "message": (
-                    f"Generated 30-day Holt-Winters seasonal forecasts for {len(forecast_results)} SKUs. "
-                    f"Rising demand trends detected on: {', '.join(rising_skus[:6]) or 'None'}."
-                ),
-                "details": {"rising_skus": rising_skus},
-            }
-        )
-
-        return {"forecast_results": forecast_results, "logs": logs}
-
-    def _node_inventory_optimizer(self, state: SupplyChainAgentState) -> Dict[str, Any]:
-        optimization_results: Dict[str, Dict[str, Any]] = {}
-        logs: List[AgentStepLog] = list(state.get("logs", []))
-        critical_count = 0
-        low_count = 0
-
-        for item in state["sku_inputs"]:
-            sku_code = item["sku_code"]
-            fc = state["forecast_results"][sku_code]
-            target_sl = state.get("service_level_override") or item["service_level_target"]
-
-            metrics = InventoryMathEngine.compute_policy_metrics(
-                current_stock=item["current_stock"],
-                in_transit_stock=item["in_transit_stock"],
-                reserved_stock=item["reserved_stock"],
-                avg_daily_demand=fc["avg_daily_forecast"],
-                demand_std_dev=fc["demand_std_dev"],
-                lead_time_days=item["lead_time_days"],
-                lead_time_std_days=item["lead_time_std_days"],
-                unit_cost=item["unit_cost"],
-                holding_cost_rate=item["holding_cost_rate"],
-                ordering_cost=item["ordering_cost"],
-                service_level_target=target_sl,
-                moq=item["moq"],
-                shelf_life_days=item.get("shelf_life_days"),
+            prompt = OPTIMIZE_ROA_PROMPT.format(
+                sku_id=sku["sku_id"],
+                name=sku["name"],
+                category=sku["category"],
+                on_hand=sku["on_hand_stock"],
+                incoming=sku["incoming_stock"],
+                backlog=sku["backlog"],
+                lead_time=sku["lead_time"],
+                mu_d=sku["mu_d"],
+                sigma_d=sku["sigma_d"],
+                safety_stock=sku["safety_stock"],
+                rop=sku["rop"],
+                eoq=sku["eoq"],
+                surge_mult=round(sku.get("surge_mult", 1.0), 2),
+                episodes_text=episodes_text,
             )
-            optimization_results[sku_code] = metrics
 
-            if metrics["stock_status"] == "CRITICAL":
-                critical_count += 1
-                logs.append(
-                    {
-                        "agent_name": "InventoryOptimizerAgent",
-                        "step": "policy_alert",
-                        "severity": "WARN",
-                        "sku_code": sku_code,
-                        "message": (
-                            f"CRITICAL stock posture on {sku_code}: {metrics['days_of_supply']} days of supply "
-                            f"(Position {metrics['inventory_position']} <= ROP {metrics['reorder_point']})."
-                        ),
-                        "details": metrics,
-                    }
+            llm_out = _invoke_groq_json(prompt)
+            deficit = max(0, sku["rop"] + sku["safety_stock"] - ip)
+            fallback_qty = max(sku["eoq"], deficit)
+
+            if llm_out is not None:
+                try:
+                    qty = max(0, int(llm_out["order_quantity"]))
+                    rationale = str(llm_out.get("rationale", "")).strip() or (
+                        f"Groq ROA recommended {qty}u based on IP={ip}, ROP={sku['rop']}, and top-6 memory episodes."
+                    )
+                except (ValueError, TypeError):
+                    qty = fallback_qty
+                    rationale = (
+                        f"Fallback deterministic policy: IP ({ip}) <= ROP ({sku['rop']}); ordering {qty}u "
+                        f"to cover {sku['lead_time']}d lead-time demand + {sku['safety_stock']}u safety stock."
+                    )
+            else:
+                qty = fallback_qty
+                avg_ep_action = (
+                    round(sum(ep["action"] for ep in episodes) / len(episodes)) if episodes else qty
                 )
-            elif metrics["stock_status"] == "LOW":
-                low_count += 1
+                rationale = (
+                    f"IP ({ip}u) breached ROP ({sku['rop']}u) at {sku['mu_d']}/day forecast; "
+                    f"ordering {qty}u aligns with EOQ ({sku['eoq']}u) and top-6 similar ChromaDB episodes (avg {avg_ep_action}u)."
+                )
 
-        logs.append(
-            {
-                "agent_name": "InventoryOptimizerAgent",
-                "step": "optimization_complete",
-                "severity": "INFO",
-                "sku_code": None,
-                "message": (
-                    f"Recalculated Safety Stock, ROP & EOQ for {len(optimization_results)} SKUs "
-                    f"({critical_count} Critical, {low_count} Low)."
-                ),
-                "details": {"critical_count": critical_count, "low_count": low_count},
-            }
-        )
-
-        return {"optimization_results": optimization_results, "logs": logs}
-
-    def _node_procurement_strategist(self, state: SupplyChainAgentState) -> Dict[str, Any]:
-        proposed_orders: List[ProposedOrderItem] = []
-        logs: List[AgentStepLog] = list(state.get("logs", []))
-        auto_approve = state.get("auto_approve_low_risk", False)
-
-        for item in state["sku_inputs"]:
-            sku_code = item["sku_code"]
-            opt = state["optimization_results"][sku_code]
-            fc = state["forecast_results"][sku_code]
-
-            qty = opt["recommended_order_qty"]
             if qty <= 0:
                 continue
 
-            total_cost = round(qty * item["unit_cost"], 2)
-            risk_flags: List[str] = []
-            if opt["stock_status"] == "CRITICAL":
-                risk_flags.append("IMMEDIATE_STOCKOUT_RISK")
-            if item["supplier_reliability"] < 0.90:
-                risk_flags.append("LOW_SUPPLIER_RELIABILITY")
-            if total_cost >= self.settings.HIGH_VALUE_APPROVAL_THRESHOLD:
-                risk_flags.append("HIGH_VALUE_PO")
-            if fc["trend_direction"] == "RISING":
-                risk_flags.append("DEMAND_SURGE_TREND")
-            if item.get("shelf_life_days"):
-                risk_flags.append("PERISHABLE_CAP_APPLIED")
-
-            urgency = "CRITICAL" if opt["stock_status"] == "CRITICAL" else "HIGH" if opt["days_of_supply"] < item["lead_time_days"] * 1.4 else "MEDIUM"
-
-            memories = self.memory.search(
-                f"{sku_code} {item['supplier_name']} {item['category']}", top_k=2, sku_code=sku_code
-            )
-            memory_context = " | ".join(m["text"] for m in memories) if memories else "No prior exception notes."
-
-            llm_rationale = _call_llm_text(
-                "You write concise procurement justifications grounded strictly in provided numbers.",
-                PROCUREMENT_RATIONALE_PROMPT.format(
-                    sku_code=sku_code,
-                    sku_name=item["name"],
-                    recommended_qty=qty,
-                    total_cost=total_cost,
-                    supplier_name=item["supplier_name"],
-                    current_stock=item["current_stock"],
-                    in_transit_stock=item["in_transit_stock"],
-                    reorder_point=opt["reorder_point"],
-                    safety_stock=opt["safety_stock"],
-                    avg_daily_demand=fc["avg_daily_forecast"],
-                    trend_direction=fc["trend_direction"],
-                    mape=fc["mape"],
-                    days_of_supply=opt["days_of_supply"],
-                    lead_time_days=item["lead_time_days"],
-                    reliability_pct=round(item["supplier_reliability"] * 100, 1),
-                    risk_flags=", ".join(risk_flags) or "None",
-                    memory_context=memory_context,
-                ),
+            marlim_cost = calculate_marlim_weighted_cost(
+                order_qty=qty,
+                on_hand_after=max(0.0, sku["on_hand_stock"] - sku["mu_d"]),
+                backlog_next=sku["backlog"],
+                ordering_cost=55.0,
+                holding_cost=sku["holding_cost"],
+                shortage_cost=sku["shortage_cost"],
             )
 
-            rationale = llm_rationale or (
-                f"Inventory position ({opt['inventory_position']} units; {opt['days_of_supply']} days of supply) "
-                f"breached the reorder point of {opt['reorder_point']} units against a {fc['avg_daily_forecast']}/day "
-                f"{fc['trend_direction'].lower()} demand forecast (MAPE {fc['mape']}%). "
-                f"Ordering {qty} units (${total_cost:,.2f}) from {item['supplier_name']} restores buffer above "
-                f"safety stock ({opt['safety_stock']} units) across a {item['lead_time_days']}-day lead time."
-            )
-
-            quality_score = state["validation_results"][sku_code]["series_check"]["quality_score"]
-            confidence = round(min(0.98, max(0.70, 0.55 + 0.30 * quality_score + 0.12 * item["supplier_reliability"])), 2)
-
-            can_auto_approve = (
-                auto_approve
-                and total_cost < self.settings.HIGH_VALUE_APPROVAL_THRESHOLD
-                and "LOW_SUPPLIER_RELIABILITY" not in risk_flags
-                and urgency != "CRITICAL"
-            )
-
-            proposed_orders.append(
+            proposed.append(
                 {
-                    "sku_id": item["sku_id"],
-                    "sku_code": sku_code,
-                    "sku_name": item["name"],
-                    "supplier_id": item["supplier_id"],
-                    "supplier_name": item["supplier_name"],
-                    "recommended_qty": qty,
-                    "unit_cost": item["unit_cost"],
-                    "total_cost": total_cost,
-                    "urgency": urgency,
-                    "confidence_score": confidence,
-                    "expected_delivery_days": item["lead_time_days"],
-                    "ai_rationale": rationale,
-                    "risk_flags": risk_flags,
-                    "auto_approved": can_auto_approve,
+                    "sku_id": sku["sku_id"],
+                    "name": sku["name"],
+                    "category": sku["category"],
+                    "quantity": qty,
+                    "shortage_cost": sku["shortage_cost"],
+                    "unit_cost": sku["unit_cost"],
+                    "cot_rationale": rationale,
+                    "marlim_cost": marlim_cost,
+                    "state_vec": state_vec,
                 }
             )
 
-        total_spend = sum(o["total_cost"] for o in proposed_orders)
-        auto_count = sum(1 for o in proposed_orders if o["auto_approved"])
-        summary = (
-            f"Analyzed {len(state['sku_inputs'])} SKUs, detected {state['anomalies_detected']} data/demand signals, "
-            f"and staged {len(proposed_orders)} replenishment POs totaling ${total_spend:,.2f} "
-            f"({auto_count} auto-approved, {len(proposed_orders) - auto_count} queued for HITL review)."
+        # Enforce MARLIM shared warehouse capacity (Lambda_k)
+        proposed = allocate_marlim_warehouse_capacity(
+            current_total_stock=total_current_stock,
+            current_total_incoming=total_incoming,
+            proposed_orders=proposed,
+            max_capacity=config.MAX_WAREHOUSE_CAPACITY,
         )
+        capped_count = sum(1 for p in proposed if p.get("capacity_capped"))
+        proposed = [p for p in proposed if p["quantity"] > 0]
 
-        logs.append(
-            {
-                "agent_name": "ProcurementStrategistAgent",
-                "step": "stage_purchase_orders",
-                "severity": "INFO",
-                "sku_code": None,
-                "message": summary,
-                "details": {"orders_count": len(proposed_orders), "total_spend": round(total_spend, 2)},
-            }
-        )
+        for p in proposed:
+            self.memory.add_episode(
+                episode_id=f"live_{p['sku_id']}_{uuid.uuid4().hex[:6]}",
+                state_vec=p["state_vec"],
+                action=p["quantity"],
+                reward=-p["marlim_cost"],
+                rationale=p["cot_rationale"],
+                sku_id=p["sku_id"],
+            )
+            logs.append(
+                {
+                    "agent_name": "ReorderOptimizationAgent (ROA)",
+                    "sku_id": p["sku_id"],
+                    "message": (
+                        f"Proposed {p['quantity']}u for {p['sku_id']} "
+                        f"{'[MARLIM capacity-capped]' if p.get('capacity_capped') else ''}: {p['cot_rationale']}"
+                    ),
+                }
+            )
 
         return {
-            "proposed_orders": proposed_orders,
-            "logs": logs,
-            "executive_summary": summary,
+            "proposed_orders": proposed,
+            "capacity_capped_count": capped_count,
+            "agent_logs": logs,
         }
 
-    def run_pipeline(
-        self,
-        db: Session,
-        sku_codes: Optional[List[str]] = None,
-        service_level_override: Optional[float] = None,
-        auto_approve_low_risk: bool = False,
-        trigger_source: str = "manual_dashboard",
-    ) -> Dict[str, Any]:
-        """Load SKUs + sales history from SQLite, run LangGraph workflow, and persist results."""
-        run_id = f"run_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    def _node_procure_spa(self, state: SupplyChainState) -> Dict[str, Any]:
+        logs = list(state.get("agent_logs", []))
+        disruption = state.get("disruption_context") or {}
+        delayed_supplier_id = disruption.get("supplier_id")
+        delay_days = int(disruption.get("delay_days", 0))
+        suppliers_by_cat: Dict[str, List[Dict[str, Any]]] = disruption.get("suppliers_by_cat", {})
 
-        query = db.query(SKU)
-        if sku_codes:
-            query = query.filter(SKU.sku_code.in_(sku_codes))
-        skus = query.order_by(SKU.sku_code).all()
+        created_pos: List[Dict[str, Any]] = []
+        today = datetime.now(timezone.utc).date()
 
-        sku_inputs: List[Dict[str, Any]] = []
-        sku_map: Dict[str, SKU] = {}
+        for item in state["proposed_orders"]:
+            cat_suppliers = list(suppliers_by_cat.get(item["category"], []))
+            if not cat_suppliers:
+                continue
 
-        for sku in skus:
-            sku_map[sku.sku_code] = sku
-            records = (
-                db.query(SalesRecord)
-                .filter(SalesRecord.sku_id == sku.id)
-                .order_by(SalesRecord.date.asc())
-                .all()
+            # Apply simulated disruption delay & rank suppliers on landed cost + lead time + SLA reliability
+            scored_vendors: List[tuple[float, Dict[str, Any], bool]] = []
+            for sup in cat_suppliers:
+                is_delayed = bool(delayed_supplier_id and sup["supplier_id"] == delayed_supplier_id)
+                eff_lt = sup["lead_time"] + (delay_days if is_delayed else 0)
+                score = (sup["unit_price"] * 0.50) + (eff_lt * 3.0) - (sup["reliability_score"] * 50.0)
+                scored_vendors.append((score, {**sup, "effective_lead_time": eff_lt}, is_delayed))
+
+            scored_vendors.sort(key=lambda tup: tup[0])
+            winner_score, winner, winner_delayed = scored_vendors[0]
+            runner_up = scored_vendors[1][1]["name"] if len(scored_vendors) > 1 else "N/A"
+            rerouted = bool(delayed_supplier_id and any(s[2] for s in scored_vendors) and not winner_delayed)
+
+            qty = max(int(winner["moq"]), int(item["quantity"]))
+            unit_price = float(winner["unit_price"])
+            total_cost = round(qty * unit_price, 2)
+            expected_delivery = (today + timedelta(days=int(winner["effective_lead_time"]))).isoformat()
+
+            # HITL Governance Gate: Auto-approve <= $1000 unless rerouted due to disruption
+            if total_cost <= config.HITL_THRESHOLD and not rerouted:
+                status = "AUTO_APPROVED"
+            else:
+                status = "PENDING_APPROVAL"
+
+            extra_note = (
+                f" Rerouted away from disrupted vendor {delayed_supplier_id} (+{delay_days}d delay)."
+                if rerouted
+                else ""
             )
-            supplier = sku.supplier
-            sku_inputs.append(
+            rationale = f"{item['cot_rationale']} Selected {winner['name']} (vs {runner_up}).{extra_note}".strip()
+
+            po_id = f"PO-{today.strftime('%Y%m%d')}-{uuid.uuid4().hex[:5].upper()}"
+            created_pos.append(
                 {
-                    "sku_id": sku.id,
-                    "sku_code": sku.sku_code,
-                    "name": sku.name,
-                    "category": sku.category,
-                    "current_stock": sku.current_stock,
-                    "in_transit_stock": sku.in_transit_stock,
-                    "reserved_stock": sku.reserved_stock,
-                    "unit_cost": sku.unit_cost,
-                    "selling_price": sku.selling_price,
-                    "holding_cost_rate": sku.holding_cost_rate,
-                    "ordering_cost": sku.ordering_cost,
-                    "lead_time_days": sku.lead_time_days,
-                    "lead_time_std_days": supplier.lead_time_std_days if supplier else 1.5,
-                    "service_level_target": sku.service_level_target,
-                    "moq": sku.moq,
-                    "shelf_life_days": sku.shelf_life_days,
-                    "supplier_id": sku.supplier_id,
-                    "supplier_name": supplier.name if supplier else "Default Supplier",
-                    "supplier_reliability": supplier.reliability_score if supplier else 0.92,
-                    "dates": [r.date for r in records],
-                    "units_sold": [r.units_sold for r in records],
-                    "stockout_flags": [r.stockout_flag for r in records],
+                    "po_id": po_id,
+                    "sku_id": item["sku_id"],
+                    "sku_name": item["name"],
+                    "supplier_id": winner["supplier_id"],
+                    "supplier_name": winner["name"],
+                    "runner_up_supplier": runner_up,
+                    "quantity": qty,
+                    "unit_cost": unit_price,
+                    "total_cost": total_cost,
+                    "expected_delivery": expected_delivery,
+                    "status": status,
+                    "cot_rationale": rationale,
                 }
             )
 
-        initial_state: SupplyChainAgentState = {
-            "run_id": run_id,
-            "trigger_source": trigger_source,
-            "service_level_override": service_level_override,
-            "auto_approve_low_risk": auto_approve_low_risk,
-            "sku_inputs": sku_inputs,
-            "validation_results": {},
-            "forecast_results": {},
-            "optimization_results": {},
+            logs.append(
+                {
+                    "agent_name": "SupplierProcurementAgent (SPA)",
+                    "sku_id": item["sku_id"],
+                    "message": (
+                        f"Drafted {po_id} ({qty}u @ ${unit_price:.2f} = ${total_cost:,.2f}) via {winner['name']} -> {status}."
+                    ),
+                }
+            )
+
+        auto_cnt = sum(1 for po in created_pos if po["status"] == "AUTO_APPROVED")
+        pending_cnt = sum(1 for po in created_pos if po["status"] == "PENDING_APPROVAL")
+        summary = (
+            f"Multi-agent cycle analyzed {len(state['all_skus'])} SKUs, flagged {len(state['flagged_skus'])}, "
+            f"staged {len(created_pos)} Purchase Orders ({auto_cnt} AUTO_APPROVED, {pending_cnt} PENDING_APPROVAL)."
+        )
+        return {"created_pos": created_pos, "agent_logs": logs, "summary": summary}
+
+    def execute_cycle(
+        self,
+        db: Session,
+        disruption_context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Run the full LangGraph pipeline against live SQLite data and persist POs + logs."""
+        skus = db.query(SKU).order_by(SKU.sku_id).all()
+        suppliers = db.query(Supplier).all()
+
+        suppliers_by_cat: Dict[str, List[Dict[str, Any]]] = {}
+        for sup in suppliers:
+            suppliers_by_cat.setdefault(sup.category, []).append(
+                {
+                    "supplier_id": sup.supplier_id,
+                    "name": sup.name,
+                    "category": sup.category,
+                    "unit_price": sup.unit_price,
+                    "lead_time": sup.lead_time,
+                    "moq": sup.moq,
+                    "reliability_score": sup.reliability_score,
+                }
+            )
+
+        sku_dicts: List[Dict[str, Any]] = []
+        sku_map: Dict[str, SKU] = {}
+        for s in skus:
+            sku_map[s.sku_id] = s
+            recent = (
+                db.query(SalesHistory.quantity_sold)
+                .filter(SalesHistory.sku_id == s.sku_id)
+                .order_by(SalesHistory.sale_date.desc())
+                .limit(60)
+                .all()
+            )
+            recent_sales = list(reversed([r[0] for r in recent]))
+            sku_dicts.append(
+                {
+                    "sku_id": s.sku_id,
+                    "name": s.name,
+                    "category": s.category,
+                    "on_hand_stock": s.on_hand_stock,
+                    "incoming_stock": s.incoming_stock,
+                    "backlog": s.backlog,
+                    "lead_time": s.lead_time,
+                    "unit_cost": s.unit_cost,
+                    "holding_cost": s.holding_cost,
+                    "shortage_cost": s.shortage_cost,
+                    "mu_d": s.mu_d,
+                    "sigma_d": s.sigma_d,
+                    "safety_stock": s.safety_stock,
+                    "rop": s.rop,
+                    "eoq": s.eoq,
+                    "status": s.status,
+                    "recent_sales": recent_sales,
+                }
+            )
+
+        ctx = dict(disruption_context or {})
+        ctx["suppliers_by_cat"] = suppliers_by_cat
+
+        initial_state: SupplyChainState = {
+            "disruption_context": ctx,
+            "all_skus": sku_dicts,
+            "flagged_skus": [],
+            "forecast_updates": {},
             "proposed_orders": [],
-            "logs": [],
-            "anomalies_detected": 0,
-            "executive_summary": "",
+            "created_pos": [],
+            "agent_logs": [],
+            "capacity_capped_count": 0,
+            "summary": "",
         }
 
         final_state = self.graph.invoke(initial_state)
 
-        # Update SKU metrics in DB
-        for sku_code, opt in final_state["optimization_results"].items():
-            sku_obj = sku_map.get(sku_code)
-            fc = final_state["forecast_results"].get(sku_code, {})
+        # Persist SKU updates
+        for sku_dict in final_state["all_skus"]:
+            sku_obj = sku_map.get(sku_dict["sku_id"])
+            fc_update = final_state["forecast_updates"].get(sku_dict["sku_id"])
             if sku_obj:
-                sku_obj.safety_stock = opt["safety_stock"]
-                sku_obj.reorder_point = opt["reorder_point"]
-                sku_obj.eoq = opt["eoq"]
-                sku_obj.avg_daily_demand = fc.get("avg_daily_forecast", sku_obj.avg_daily_demand)
-                sku_obj.demand_std_dev = fc.get("demand_std_dev", sku_obj.demand_std_dev)
-                sku_obj.days_of_supply = opt["days_of_supply"]
-                sku_obj.stock_status = opt["stock_status"]
+                sku_obj.status = sku_dict["status"]
+                if fc_update:
+                    sku_obj.mu_d = fc_update["mu_d"]
+                    sku_obj.sigma_d = fc_update["sigma_d"]
+                    sku_obj.safety_stock = fc_update["safety_stock"]
+                    sku_obj.rop = fc_update["rop"]
+                    sku_obj.eoq = fc_update["eoq"]
 
-        # Persist proposed POs (avoid duplicating open PENDING_APPROVAL POs for same SKU)
-        created_orders: List[PurchaseOrder] = []
-        existing_pending_sku_ids = {
-            po.sku_id
-            for po in db.query(PurchaseOrder)
+        # Avoid duplicate pending POs for the same SKU during repeated runs
+        existing_pending_skus = {
+            row[0]
+            for row in db.query(PurchaseOrder.sku_id)
             .filter(PurchaseOrder.status == "PENDING_APPROVAL")
             .all()
         }
 
-        po_counter = db.query(PurchaseOrder).count() + 1
-        for item in final_state["proposed_orders"]:
-            if item["sku_id"] in existing_pending_sku_ids and not item["auto_approved"]:
+        persisted_pos: List[PurchaseOrder] = []
+        for po_data in final_state["created_pos"]:
+            if po_data["sku_id"] in existing_pending_skus and po_data["status"] == "PENDING_APPROVAL":
                 continue
-
-            status = "APPROVED" if item["auto_approved"] else "PENDING_APPROVAL"
-            po = PurchaseOrder(
-                po_number=f"PO-{datetime.now(timezone.utc).strftime('%Y%m')}-{po_counter:04d}",
-                sku_id=item["sku_id"],
-                supplier_id=item["supplier_id"],
-                recommended_qty=item["recommended_qty"],
-                approved_qty=item["recommended_qty"] if item["auto_approved"] else None,
-                unit_cost=item["unit_cost"],
-                total_cost=item["total_cost"],
-                status=status,
-                urgency=item["urgency"],
-                confidence_score=item["confidence_score"],
-                expected_delivery_days=item["expected_delivery_days"],
-                ai_rationale=item["ai_rationale"],
-                risk_flags=json.dumps(item["risk_flags"]),
-                reviewed_by="Autonomous Policy Guardrail" if item["auto_approved"] else None,
-                reviewed_at=datetime.now(timezone.utc) if item["auto_approved"] else None,
-            )
-            po_counter += 1
-            db.add(po)
-            created_orders.append(po)
-
-            if item["auto_approved"]:
-                sku_obj = sku_map.get(item["sku_code"])
+            po_obj = PurchaseOrder(**po_data)
+            db.add(po_obj)
+            persisted_pos.append(po_obj)
+            if po_data["status"] == "AUTO_APPROVED":
+                sku_obj = sku_map.get(po_data["sku_id"])
                 if sku_obj:
-                    sku_obj.in_transit_stock += item["recommended_qty"]
+                    sku_obj.incoming_stock += po_data["quantity"]
 
-        # Persist agent execution logs
-        created_logs: List[AgentLog] = []
-        for entry in final_state["logs"]:
-            log_row = AgentLog(
-                run_id=run_id,
-                agent_name=entry["agent_name"],
-                step=entry["step"],
-                severity=entry["severity"],
-                sku_code=entry.get("sku_code"),
-                message=entry["message"],
-                details_json=json.dumps(entry.get("details", {})),
+        for entry in final_state["agent_logs"]:
+            db.add(
+                AgentLog(
+                    agent_name=entry["agent_name"],
+                    sku_id=entry.get("sku_id"),
+                    message=entry["message"],
+                )
             )
-            db.add(log_row)
-            created_logs.append(log_row)
-
-        self.memory.add_memory(
-            text=f"Agent Run {run_id}: {final_state['executive_summary']}",
-            category="agent_run",
-            metadata={"run_id": run_id, "orders": len(created_orders)},
-        )
 
         db.commit()
-        for po in created_orders:
+        for po in persisted_pos:
             db.refresh(po)
-        for log_row in created_logs:
-            db.refresh(log_row)
 
         return {
-            "run_id": run_id,
-            "status": "COMPLETED",
-            "skus_analyzed": len(sku_inputs),
-            "anomalies_detected": final_state["anomalies_detected"],
-            "orders_generated": len(created_orders),
-            "auto_approved_orders": sum(1 for o in created_orders if o.status == "APPROVED"),
-            "total_recommended_spend": round(sum(o.total_cost for o in created_orders), 2),
-            "summary": final_state["executive_summary"],
-            "logs": created_logs,
-            "generated_orders": created_orders,
+            "summary": final_state["summary"],
+            "flagged_count": len(final_state["flagged_skus"]),
+            "capacity_capped_count": final_state["capacity_capped_count"],
+            "created_orders": len(persisted_pos),
+            "orders": persisted_pos,
         }
 
 
-class SupplyChainCopilot:
-    """Grounded conversational AI copilot with live SQL + semantic vector memory retrieval."""
+def answer_copilot_query(db: Session, message: str) -> Dict[str, Any]:
+    """Answer user supply chain queries grounded in live SQLite SKUs, POs, and AgentLogs."""
+    skus = db.query(SKU).all()
+    orders = db.query(PurchaseOrder).order_by(PurchaseOrder.created_at.desc()).limit(15).all()
+    logs = db.query(AgentLog).order_by(AgentLog.timestamp.desc()).limit(10).all()
 
-    def __init__(self) -> None:
-        self.memory = SupplyChainVectorMemory()
-        self.memory.seed_defaults_if_empty()
+    critical = [s for s in skus if s.status == "CRITICAL"]
+    low = [s for s in skus if s.status == "LOW_STOCK"]
+    pending_pos = [o for o in orders if o.status == "PENDING_APPROVAL"]
+    total_val = sum(s.on_hand_stock * s.unit_cost for s in skus)
 
-    def answer(self, db: Session, message: str, session_id: str = "default", include_memory: bool = True) -> Dict[str, Any]:
-        skus = db.query(SKU).all()
-        suppliers = db.query(Supplier).all()
-        pending_pos = db.query(PurchaseOrder).filter(PurchaseOrder.status == "PENDING_APPROVAL").all()
+    context_text = (
+        f"Inventory Snapshot: {len(skus)} SKUs (${total_val:,.2f} total value), "
+        f"{len(critical)} CRITICAL, {len(low)} LOW_STOCK.\n"
+        f"Critical SKUs: {', '.join(f'{s.sku_id} ({s.name}: stock={s.on_hand_stock}, ROP={s.rop})' for s in critical[:6]) or 'None'}.\n"
+        f"Pending POs ({len(pending_pos)}): {', '.join(f'{p.po_id} {p.sku_id} {p.quantity}u (${p.total_cost:,.2f})' for p in pending_pos[:6]) or 'None'}.\n"
+        f"Latest Logs: {'; '.join(f'{l.agent_name}: {l.message}' for l in logs[:4])}."
+    )
 
-        critical_skus = [s for s in skus if s.stock_status == "CRITICAL"]
-        low_skus = [s for s in skus if s.stock_status == "LOW"]
-        overstock_skus = [s for s in skus if s.stock_status == "OVERSTOCK"]
-        total_value = sum(s.current_stock * s.unit_cost for s in skus)
+    llm_answer = invoke_groq_chat(
+        COPILOT_SYSTEM_PROMPT,
+        f"Context:\n{context_text}\n\nUser Question: {message}",
+    )
 
-        msg_lower = message.lower()
-        referenced_skus = [
-            s.sku_code for s in skus if s.sku_code.lower() in msg_lower or s.name.lower() in msg_lower
+    if llm_answer:
+        return {"reply": llm_answer, "mode": "groq_llama3_70b"}
+
+    # Deterministic grounded fallback
+    q = message.lower()
+    if any(k in q for k in ["critical", "stockout", "risk", "low"]):
+        lines = [
+            f"Live Risk Summary across **{len(skus)} SKUs** (${total_val:,.2f} on-hand): "
+            f"**{len(critical)} CRITICAL** and **{len(low)} LOW_STOCK**."
         ]
-
-        memory_hits = self.memory.search(message, top_k=3) if include_memory else []
-
-        # Build compact grounded snapshot for LLM or deterministic response
-        sku_highlights = []
-        focus_list = [s for s in skus if s.sku_code in referenced_skus] or sorted(
-            skus, key=lambda x: x.days_of_supply
-        )[:6]
-        for s in focus_list:
-            sku_highlights.append(
-                f"{s.sku_code} ({s.name}): stock={s.current_stock}, in_transit={s.in_transit_stock}, "
-                f"ROP={s.reorder_point}, SS={s.safety_stock}, DoS={s.days_of_supply}d, status={s.stock_status}, "
-                f"demand={s.avg_daily_demand}/d, supplier={s.supplier.name if s.supplier else 'N/A'}"
+        for s in (critical + low)[:6]:
+            lines.append(
+                f"- **{s.sku_id} ({s.name})**: On-hand `{s.on_hand_stock}u`, ROP `{s.rop}u`, Safety Stock `{s.safety_stock}u`, "
+                f"Forecast `{s.mu_d}/d` ({s.status})."
             )
-
-        context_block = (
-            f"Portfolio Summary: {len(skus)} SKUs (${total_value:,.2f} inventory value), "
-            f"{len(critical_skus)} CRITICAL, {len(low_skus)} LOW, {len(overstock_skus)} OVERSTOCK. "
-            f"Pending HITL POs: {len(pending_pos)} (${sum(p.total_cost for p in pending_pos):,.2f}). "
-            f"Suppliers: {len(suppliers)}.\n"
-            f"Focus SKUs:\n- " + "\n- ".join(sku_highlights) + "\n"
-            f"Memory Hits:\n- " + ("\n- ".join(m["text"] for m in memory_hits) if memory_hits else "None")
+        reply = "\n".join(lines)
+    elif any(k in q for k in ["po", "order", "approval", "hitl", "pending"]):
+        lines = [f"There are **{len(pending_pos)} pending HITL Purchase Orders**:"]
+        for p in pending_pos[:6]:
+            lines.append(
+                f"- **{p.po_id}** ({p.sku_id} — {p.sku_name}): `{p.quantity}u` from {p.supplier_name} (${p.total_cost:,.2f})."
+            )
+        if not pending_pos:
+            lines.append("Run a Multi-Agent Cycle to evaluate stock and stage new Purchase Orders.")
+        reply = "\n".join(lines)
+    else:
+        reply = (
+            f"**Executive Supply Chain Status**\n"
+            f"- **Catalog**: {len(skus)} SKUs (${total_val:,.2f} inventory value) — {len(critical)} Critical, {len(low)} Low Stock.\n"
+            f"- **HITL Queue**: {len(pending_pos)} orders awaiting review.\n"
+            f"- **Top Critical SKUs**: {', '.join(s.sku_id for s in critical[:5]) or 'None'}."
         )
 
-        llm_reply = _call_llm_text(
-            COPILOT_SYSTEM_PROMPT,
-            f"Context:\n{context_block}\n\nUser Question: {message}",
-        )
-
-        if llm_reply:
-            mode = "llm"
-            reply = llm_reply
-        else:
-            mode = "grounded_deterministic"
-            reply = self._build_deterministic_reply(
-                message=message,
-                skus=skus,
-                critical_skus=critical_skus,
-                low_skus=low_skus,
-                overstock_skus=overstock_skus,
-                pending_pos=pending_pos,
-                suppliers=suppliers,
-                focus_list=focus_list,
-                total_value=total_value,
-                memory_hits=memory_hits,
-            )
-
-        suggested_actions = []
-        if critical_skus:
-            suggested_actions.append(f"Review {len(critical_skus)} critical SKUs in HITL Queue")
-        if pending_pos:
-            suggested_actions.append(f"Approve or modify {len(pending_pos)} pending purchase orders")
-        suggested_actions.append("Run a +35% demand stress test in What-If Simulator")
-
-        return {
-            "reply": reply,
-            "session_id": session_id,
-            "referenced_skus": referenced_skus or [s.sku_code for s in focus_list[:3]],
-            "memory_hits": memory_hits,
-            "suggested_actions": suggested_actions,
-            "mode": mode,
-        }
-
-    @staticmethod
-    def _build_deterministic_reply(
-        message: str,
-        skus: List[SKU],
-        critical_skus: List[SKU],
-        low_skus: List[SKU],
-        overstock_skus: List[SKU],
-        pending_pos: List[PurchaseOrder],
-        suppliers: List[Supplier],
-        focus_list: List[SKU],
-        total_value: float,
-        memory_hits: List[Dict[str, Any]],
-    ) -> str:
-        q = message.lower()
-        lines: List[str] = []
-
-        if any(k in q for k in ["critical", "stockout", "urgent", "risk", "low"]):
-            lines.append(
-                f"### Live Stockout & Risk Briefing\n"
-                f"Across **{len(skus)} active SKUs** (${total_value:,.2f} on-hand value), there are "
-                f"**{len(critical_skus)} CRITICAL** and **{len(low_skus)} LOW** stock items:"
-            )
-            for s in (critical_skus + low_skus)[:6]:
-                lines.append(
-                    f"- **{s.sku_code} ({s.name})**: `{s.current_stock}` on-hand (`{s.days_of_supply}d` supply) "
-                    f"vs. Reorder Point `{s.reorder_point}` and Safety Stock `{s.safety_stock}` — Status: **{s.stock_status}**."
-                )
-        elif any(k in q for k in ["po", "order", "approval", "hitl", "queue", "spend"]):
-            total_po = sum(p.total_cost for p in pending_pos)
-            lines.append(
-                f"### HITL Procurement Queue Summary\n"
-                f"There are **{len(pending_pos)} pending purchase orders** totaling **${total_po:,.2f}** awaiting manager decision:"
-            )
-            for p in pending_pos[:5]:
-                lines.append(
-                    f"- **{p.po_number}** ({p.sku.sku_code if p.sku else ''}): `{p.recommended_qty}` units "
-                    f"(${p.total_cost:,.2f}) | Urgency: **{p.urgency}** | Confidence: `{int(p.confidence_score * 100)}%`"
-                )
-        elif any(k in q for k in ["supplier", "vendor", "lead time", "reliability"]):
-            lines.append("### Supplier Lead-Time & Reliability Assessment")
-            for sup in sorted(suppliers, key=lambda x: x.reliability_score):
-                lines.append(
-                    f"- **{sup.name}** (`{sup.code}`, {sup.region}): Avg Lead Time `{sup.avg_lead_time_days}d` "
-                    f"(±{sup.lead_time_std_days}d), Reliability `{sup.reliability_score * 100:.1f}%`, "
-                    f"On-Time `{sup.on_time_rate * 100:.1f}%`."
-                )
-        elif any(k in q for k in ["overstock", "excess", "capital", "working capital"]):
-            excess_val = sum(max(0, s.current_stock - s.reorder_point) * s.unit_cost for s in overstock_skus)
-            lines.append(
-                f"### Working Capital & Overstock Optimization\n"
-                f"**{len(overstock_skus)} SKUs** are currently overstocked, tying up roughly **${excess_val:,.2f}** in excess buffer:"
-            )
-            for s in overstock_skus[:5]:
-                lines.append(
-                    f"- **{s.sku_code} ({s.name})**: `{s.current_stock}` units (`{s.days_of_supply}d` supply vs. EOQ `{s.eoq}`)."
-                )
-        else:
-            lines.append(
-                f"### Supply Chain Executive Snapshot\n"
-                f"- **Catalog Health**: {len(skus)} SKUs (${total_value:,.2f} on-hand) — "
-                f"{len(critical_skus)} Critical, {len(low_skus)} Low, {len(overstock_skus)} Overstock.\n"
-                f"- **Procurement Queue**: {len(pending_pos)} POs pending HITL review (${sum(p.total_cost for p in pending_pos):,.2f})."
-            )
-            for s in focus_list[:4]:
-                lines.append(
-                    f"- **{s.sku_code} ({s.name})**: `{s.current_stock}` units (`{s.days_of_supply}d` supply), "
-                    f"ROP `{s.reorder_point}`, EOQ `{s.eoq}` ({s.stock_status})."
-                )
-
-        if memory_hits:
-            lines.append("\n**Relevant Institutional Memory:**")
-            for mem in memory_hits[:2]:
-                lines.append(f"- _{mem['text']}_")
-
-        return "\n".join(lines)
+    return {"reply": reply, "mode": "deterministic_fallback"}

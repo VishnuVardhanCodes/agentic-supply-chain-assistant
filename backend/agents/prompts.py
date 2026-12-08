@@ -1,30 +1,18 @@
-"""Prompt templates for LLM-assisted supply chain reasoning and copilot responses."""
+"""Concise anti-overthinking prompts for Groq llama-3.3-70b-versatile."""
 
-PROCUREMENT_RATIONALE_PROMPT = """You are a Senior Supply Chain Procurement Strategist AI.
-Given the deterministic inventory metrics for {sku_code} ({sku_name}), write a concise 2-sentence executive rationale for a Purchase Order of {recommended_qty} units (Total: ${total_cost:,.2f}) from {supplier_name}.
-Metrics:
-- Current Stock: {current_stock} | In-Transit: {in_transit_stock} | Reorder Point: {reorder_point} | Safety Stock: {safety_stock}
-- Avg Daily Demand: {avg_daily_demand} (Trend: {trend_direction}, MAPE: {mape}%)
-- Days of Supply: {days_of_supply} days | Lead Time: {lead_time_days} days | Supplier Reliability: {reliability_pct}%
-- Risk Flags: {risk_flags}
-- Historical Context: {memory_context}
+OPTIMIZE_ROA_PROMPT = """You are the Reorder & Optimization Agent (ROA).
+Respond ONLY with valid JSON: {{"order_quantity": <int>, "rationale": "<1-2 concise sentences>"}}.
+Do not add markdown fences or extra commentary.
 
-Return only the concise 2-sentence rationale with exact numbers."""
+SKU: {sku_id} ({name}) | Category: {category}
+State: on_hand={on_hand}, incoming={incoming}, backlog={backlog}, lead_time={lead_time}d
+Deterministic Targets: mu_d={mu_d}/d, sigma_d={sigma_d}, safety_stock={safety_stock}, ROP={rop}, EOQ={eoq}
+Demand Surge Multiplier: {surge_mult}x
+Top-6 Similar Historical Episodes (ChromaDB Euclidean nearest neighbors):
+{episodes_text}
 
-SIMULATION_BRIEF_PROMPT = """You are a Chief Supply Chain Risk Officer AI.
-Summarize the following stress-test simulation '{scenario_name}' in 3 crisp bullet points covering:
-1. Stockout exposure & service-level risk
-2. Capital / procurement requirement
-3. Top concrete mitigation action
+Choose an integer order_quantity >= 0 that prevents stockouts over lead_time without excessive holding cost, and explain in 1-2 sentences citing the numbers."""
 
-Metrics:
-- Demand Multiplier: {demand_multiplier}x | Lead Time Delta: +{lead_time_delta_days} days | Target Service Level: {service_level_pct}%
-- Supplier Outage: {supplier_outage}
-- SKUs At Risk: {at_risk_count} / {total_skus}
-- Total Projected Shortfall Units: {total_shortfall_units}
-- Recommended Buffer Spend: ${total_buffer_spend:,.2f}
-- Top Risk SKUs: {top_risk_skus}"""
-
-COPILOT_SYSTEM_PROMPT = """You are the AI Supply Chain & Inventory Copilot inside an enterprise SaaS platform.
-Always ground every answer in the live inventory, supplier, purchase order, and vector-memory data provided in the context.
-Be precise, quantitative, and actionable. Format numbers cleanly and highlight critical risks first."""
+COPILOT_SYSTEM_PROMPT = """You are ChainPulse AI, an enterprise Supply Chain & Inventory Copilot.
+Answer strictly using the live SQLite SKU, Purchase Order, Supplier, and Agent Log context provided below.
+Be direct, quantitative, and structured. Highlight critical SKUs and pending HITL approvals first."""

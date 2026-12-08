@@ -1,133 +1,57 @@
-"""Time-series demand forecasting with Holt-Winters / EWMA + weekday seasonality."""
+"""Deterministic SKU demand forecasting using SimpleExpSmoothing with NumPy fallback."""
 
-from datetime import datetime, timedelta
-from typing import Any, Dict, List
+from typing import Dict, Sequence
 import numpy as np
+from statsmodels.tsa.holtwinters import SimpleExpSmoothing
 
 
-class DemandForecaster:
-    """Produces multi-horizon demand forecasts with confidence intervals and MAPE."""
+def forecast_sku_demand(quantities: Sequence[float], horizon: int = 7) -> Dict[str, float]:
+    """
+    Forecast SKU daily demand over `horizon` days.
 
-    @staticmethod
-    def forecast_demand(
-        dates: List[str],
-        demand_series: List[float],
-        horizon_days: int = 30,
-    ) -> Dict[str, Any]:
-        """Generate a 30-day (configurable) demand forecast with 95% confidence bands."""
-        if not demand_series:
-            today = datetime.utcnow().date()
-            future = [
-                {
-                    "date": (today + timedelta(days=i + 1)).isoformat(),
-                    "actual": None,
-                    "forecast": 10.0,
-                    "lower_bound": 6.0,
-                    "upper_bound": 14.0,
-                }
-                for i in range(horizon_days)
-            ]
-            return {
-                "model_used": "Baseline Flat Prior",
-                "avg_daily_forecast": 10.0,
-                "demand_std_dev": 2.0,
-                "mape": 12.0,
-                "trend_direction": "STABLE",
-                "seasonality_strength": 0.0,
-                "forecast_points": future,
-            }
-
-        y = np.array(demand_series, dtype=float)
-        n = len(y)
-
-        # Estimate weekly seasonality (7-day cycle) when at least 21 days exist
-        seasonality = np.ones(7, dtype=float)
-        seasonality_strength = 0.0
-        mean_y = float(np.mean(y)) if np.mean(y) > 0 else 1.0
-
-        if n >= 21:
-            for d in range(7):
-                day_vals = y[d::7]
-                if len(day_vals) > 0:
-                    seasonality[d] = max(0.5, min(1.8, float(np.mean(day_vals)) / mean_y))
-            seasonality = seasonality / np.mean(seasonality)
-            seasonality_strength = round(float(np.std(seasonality)), 3)
-
-        # Deseasonalize and apply double exponential smoothing (Holt's linear trend)
-        alpha = 0.30
-        beta = 0.10
-        deseason = np.array([y[i] / seasonality[i % 7] for i in range(n)], dtype=float)
-
-        level = float(deseason[0])
-        trend = float((deseason[min(6, n - 1)] - deseason[0]) / max(1, min(6, n - 1)))
-        fitted = np.zeros(n, dtype=float)
-
-        for t in range(n):
-            fitted[t] = max(0.1, (level + trend) * seasonality[t % 7])
-            prev_level = level
-            level = alpha * deseason[t] + (1.0 - alpha) * (level + trend)
-            trend = beta * (level - prev_level) + (1.0 - beta) * trend
-
-        # Dampen extreme trends for long horizons
-        damped_trend = float(np.clip(trend, -0.15 * mean_y, 0.15 * mean_y))
-
-        residuals = y - fitted
-        resid_std = float(np.std(residuals)) if n > 2 else max(1.0, 0.2 * mean_y)
-
-        nonzero_mask = y > 0.5
-        if np.any(nonzero_mask):
-            mape = float(np.mean(np.abs(residuals[nonzero_mask]) / y[nonzero_mask]) * 100.0)
-        else:
-            mape = 10.0
-        mape = round(min(48.0, max(3.5, mape)), 2)
-
-        last_date = datetime.strptime(dates[-1], "%Y-%m-%d").date() if dates else datetime.utcnow().date()
-
-        forecast_points: List[Dict[str, Any]] = []
-        history_window = min(30, n)
-        for idx in range(n - history_window, n):
-            forecast_points.append(
-                {
-                    "date": dates[idx] if idx < len(dates) else last_date.isoformat(),
-                    "actual": round(float(y[idx]), 2),
-                    "forecast": round(float(fitted[idx]), 2),
-                    "lower_bound": None,
-                    "upper_bound": None,
-                }
-            )
-
-        future_vals: List[float] = []
-        for h in range(1, horizon_days + 1):
-            day_idx = (n + h - 1) % 7
-            damped_step = sum(0.92 ** k for k in range(1, h + 1))
-            point_est = max(0.5, (level + damped_trend * damped_step) * seasonality[day_idx])
-            margin = 1.96 * resid_std * np.sqrt(1.0 + 0.03 * h)
-            future_date = (last_date + timedelta(days=h)).isoformat()
-
-            future_vals.append(point_est)
-            forecast_points.append(
-                {
-                    "date": future_date,
-                    "actual": None,
-                    "forecast": round(float(point_est), 2),
-                    "lower_bound": round(max(0.0, float(point_est - margin)), 2),
-                    "upper_bound": round(float(point_est + margin), 2),
-                }
-            )
-
-        if damped_trend > 0.015 * mean_y:
-            trend_direction = "RISING"
-        elif damped_trend < -0.015 * mean_y:
-            trend_direction = "FALLING"
-        else:
-            trend_direction = "STABLE"
-
+    Uses statsmodels SimpleExpSmoothing when at least 10 observations are present,
+    falling back to an exponentially weighted NumPy average for short series.
+    Returns mu_d (mean daily demand), sigma_d (daily std dev), and forecast_horizon_total.
+    """
+    arr = np.asarray([max(0.0, float(x)) for x in quantities], dtype=float)
+    if arr.size == 0:
         return {
-            "model_used": "Holt-Winters Damped Trend + 7-Day Seasonality",
-            "avg_daily_forecast": round(float(np.mean(future_vals)), 2),
-            "demand_std_dev": round(max(0.5, resid_std), 2),
-            "mape": mape,
-            "trend_direction": trend_direction,
-            "seasonality_strength": seasonality_strength,
-            "forecast_points": forecast_points,
+            "mu_d": 10.0,
+            "sigma_d": 2.5,
+            "forecast_horizon_total": round(10.0 * horizon, 2),
         }
+
+    if arr.size == 1:
+        val = float(arr[0])
+        return {
+            "mu_d": round(max(0.5, val), 2),
+            "sigma_d": round(max(0.5, val * 0.2), 2),
+            "forecast_horizon_total": round(max(0.5, val) * horizon, 2),
+        }
+
+    sigma_d = float(np.std(arr, ddof=1)) if arr.size > 1 else max(0.5, float(arr[0]) * 0.2)
+    sigma_d = max(0.5, sigma_d)
+
+    mu_d: float
+    if arr.size >= 10:
+        try:
+            model = SimpleExpSmoothing(arr, initialization_method="heuristic").fit(
+                smoothing_level=0.25, optimized=False
+            )
+            fc = model.forecast(steps=horizon)
+            mu_d = float(np.mean(fc))
+        except Exception:
+            weights = np.exp(np.linspace(-1.5, 0.0, arr.size))
+            weights /= np.sum(weights)
+            mu_d = float(np.sum(arr * weights))
+    else:
+        weights = np.exp(np.linspace(-1.5, 0.0, arr.size))
+        weights /= np.sum(weights)
+        mu_d = float(np.sum(arr * weights))
+
+    mu_d = max(0.5, mu_d)
+    return {
+        "mu_d": round(mu_d, 2),
+        "sigma_d": round(sigma_d, 2),
+        "forecast_horizon_total": round(mu_d * horizon, 2),
+    }

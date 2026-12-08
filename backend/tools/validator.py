@@ -1,148 +1,126 @@
-"""Data quality validation, outlier detection, and stock anomaly checks."""
+"""CSV DataFrame validation for inventory_data.csv, sales_history.csv, and suppliers.csv."""
 
-from typing import Any, Dict, List
-import numpy as np
+from typing import Dict, List, Optional
+import pandas as pd
 
 
-class DataValidator:
-    """Validates SKU records, supplier health, and historical demand series."""
+REQUIRED_INVENTORY_COLS = {
+    "sku_id",
+    "name",
+    "category",
+    "on_hand_stock",
+    "incoming_stock",
+    "backlog",
+    "lead_time",
+    "unit_cost",
+    "holding_cost",
+    "shortage_cost",
+}
 
-    @staticmethod
-    def validate_sku_record(sku_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Validate integrity of SKU parameters and flag operational anomalies."""
-        issues: List[str] = []
-        warnings: List[str] = []
+REQUIRED_SALES_COLS = {"sku_id", "sale_date", "quantity_sold"}
 
-        current_stock = int(sku_data.get("current_stock", 0))
-        in_transit = int(sku_data.get("in_transit_stock", 0))
-        reserved = int(sku_data.get("reserved_stock", 0))
-        unit_cost = float(sku_data.get("unit_cost", 0.0))
-        selling_price = float(sku_data.get("selling_price", 0.0))
-        lead_time = float(sku_data.get("lead_time_days", 0.0))
-        moq = int(sku_data.get("moq", 1))
+REQUIRED_SUPPLIER_COLS = {
+    "supplier_id",
+    "name",
+    "category",
+    "unit_price",
+    "lead_time",
+    "moq",
+    "reliability_score",
+}
 
-        if current_stock < 0:
-            issues.append("Negative on-hand inventory detected.")
-        if reserved > current_stock + in_transit:
-            warnings.append("Reserved units exceed current + in-transit inventory.")
-        if unit_cost <= 0:
-            issues.append("Unit cost must be strictly positive.")
-        if selling_price < unit_cost:
-            warnings.append("Negative gross margin: selling price is below unit cost.")
-        if lead_time <= 0 or lead_time > 120:
-            warnings.append(f"Unusual supplier lead time ({lead_time} days).")
-        if moq < 1:
-            issues.append("Minimum order quantity (MOQ) must be >= 1.")
 
+def validate_uploaded_dataframes(
+    inventory_df: Optional[pd.DataFrame] = None,
+    sales_df: Optional[pd.DataFrame] = None,
+    suppliers_df: Optional[pd.DataFrame] = None,
+) -> Dict[str, object]:
+    """Validate uploaded supply chain CSV DataFrames and return structured report."""
+    errors: List[str] = []
+    warnings: List[str] = []
+    record_counts: Dict[str, int] = {}
+
+    if inventory_df is None and sales_df is None and suppliers_df is None:
         return {
-            "is_valid": len(issues) == 0,
-            "issues": issues,
-            "warnings": warnings,
+            "valid": False,
+            "errors": ["At least one CSV file must be provided."],
+            "warnings": [],
+            "record_counts": {},
         }
 
-    @staticmethod
-    def inspect_demand_series(
-        units_sold: List[int],
-        stockout_flags: List[bool] | None = None,
-    ) -> Dict[str, Any]:
-        """Detect demand spikes, censored stockout days, and zero-inflation."""
-        if not units_sold:
-            return {
-                "data_points": 0,
-                "anomaly_count": 0,
-                "stockout_days": 0,
-                "zero_demand_days": 0,
-                "z_score_outliers": [],
-                "cleaned_series": [],
-                "quality_score": 0.0,
-            }
-
-        arr = np.array(units_sold, dtype=float)
-        flags = stockout_flags or [False] * len(units_sold)
-
-        mean = float(np.mean(arr))
-        std = float(np.std(arr)) if len(arr) > 1 else 0.0
-        outliers: List[Dict[str, Any]] = []
-
-        if std > 1e-6:
-            z_scores = (arr - mean) / std
-            for idx, z in enumerate(z_scores):
-                if abs(z) >= 2.5:
-                    outliers.append(
-                        {"day_index": idx, "value": float(arr[idx]), "z_score": round(float(z), 2)}
-                    )
-
-        # Impute censored stockout days using rolling median of non-stockout days
-        non_stockout = [v for v, s in zip(arr, flags) if not s and v > 0]
-        replacement_val = float(np.median(non_stockout)) if non_stockout else mean
-
-        cleaned = []
-        stockout_days = 0
-        for val, is_stockout in zip(arr, flags):
-            if is_stockout:
-                stockout_days += 1
-                cleaned.append(max(val, replacement_val))
-            else:
-                cleaned.append(float(val))
-
-        zero_days = int(np.sum(arr == 0))
-        penalty = min(0.4, (len(outliers) * 0.03) + (stockout_days * 0.015))
-        quality_score = round(max(0.5, 1.0 - penalty), 3)
-
-        return {
-            "data_points": len(units_sold),
-            "anomaly_count": len(outliers),
-            "stockout_days": stockout_days,
-            "zero_demand_days": zero_days,
-            "z_score_outliers": outliers[:10],
-            "cleaned_series": [round(x, 2) for x in cleaned],
-            "quality_score": quality_score,
-        }
-
-    @staticmethod
-    def validate_csv_rows(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Validate uploaded CSV rows for bulk SKU ingestion."""
-        required_cols = {"sku_code", "name", "category", "current_stock", "unit_cost", "selling_price"}
-        if not rows:
-            return {"valid": False, "error": "CSV file contains no data rows.", "valid_rows": [], "errors": []}
-
-        missing = required_cols - set(rows[0].keys())
+    if inventory_df is not None:
+        record_counts["inventory_rows"] = int(len(inventory_df))
+        missing = REQUIRED_INVENTORY_COLS - set(inventory_df.columns)
         if missing:
-            return {
-                "valid": False,
-                "error": f"Missing required CSV columns: {', '.join(sorted(missing))}",
-                "valid_rows": [],
-                "errors": [],
-            }
+            errors.append(f"inventory_data.csv missing columns: {', '.join(sorted(missing))}")
+        else:
+            if inventory_df[list(REQUIRED_INVENTORY_COLS)].isnull().any().any():
+                null_cols = [
+                    c for c in REQUIRED_INVENTORY_COLS if inventory_df[c].isnull().any()
+                ]
+                errors.append(f"inventory_data.csv contains null values in: {', '.join(sorted(null_cols))}")
 
-        valid_rows: List[Dict[str, Any]] = []
-        errors: List[str] = []
+            dups = inventory_df["sku_id"][inventory_df["sku_id"].duplicated()].tolist()
+            if dups:
+                errors.append(f"inventory_data.csv has duplicate sku_id(s): {', '.join(map(str, dups[:10]))}")
 
-        for idx, row in enumerate(rows, start=1):
-            try:
-                parsed = {
-                    "sku_code": str(row["sku_code"]).strip(),
-                    "name": str(row["name"]).strip(),
-                    "category": str(row["category"]).strip(),
-                    "warehouse": str(row.get("warehouse") or "US-East-DC").strip(),
-                    "current_stock": int(float(row["current_stock"])),
-                    "in_transit_stock": int(float(row.get("in_transit_stock") or 0)),
-                    "unit_cost": float(row["unit_cost"]),
-                    "selling_price": float(row["selling_price"]),
-                    "lead_time_days": float(row.get("lead_time_days") or 7.0),
-                    "moq": int(float(row.get("moq") or 10)),
-                    "avg_daily_demand": float(row.get("avg_daily_demand") or 12.0),
-                }
-                check = DataValidator.validate_sku_record(parsed)
-                if check["is_valid"]:
-                    valid_rows.append(parsed)
-                else:
-                    errors.append(f"Row {idx} ({parsed['sku_code']}): {'; '.join(check['issues'])}")
-            except (ValueError, TypeError) as exc:
-                errors.append(f"Row {idx}: invalid numeric/field value ({exc})")
+            neg_stock = inventory_df[pd.to_numeric(inventory_df["on_hand_stock"], errors="coerce") < 0]
+            if len(neg_stock) > 0:
+                errors.append(
+                    f"inventory_data.csv has {len(neg_stock)} row(s) with negative on_hand_stock."
+                )
 
-        return {
-            "valid": len(valid_rows) > 0,
-            "valid_rows": valid_rows,
-            "errors": errors,
-        }
+            bad_lt = inventory_df[pd.to_numeric(inventory_df["lead_time"], errors="coerce") <= 0]
+            if len(bad_lt) > 0:
+                errors.append(
+                    f"inventory_data.csv has {len(bad_lt)} row(s) with lead_time <= 0."
+                )
+
+            high_backlog = inventory_df[
+                pd.to_numeric(inventory_df["backlog"], errors="coerce")
+                > pd.to_numeric(inventory_df["on_hand_stock"], errors="coerce")
+            ]
+            if len(high_backlog) > 0:
+                warnings.append(
+                    f"{len(high_backlog)} SKU(s) currently have backlog exceeding on_hand_stock."
+                )
+
+    if sales_df is not None:
+        record_counts["sales_rows"] = int(len(sales_df))
+        missing = REQUIRED_SALES_COLS - set(sales_df.columns)
+        if missing:
+            errors.append(f"sales_history.csv missing columns: {', '.join(sorted(missing))}")
+        else:
+            if sales_df[list(REQUIRED_SALES_COLS)].isnull().any().any():
+                errors.append("sales_history.csv contains null values in required columns.")
+            neg_sales = sales_df[pd.to_numeric(sales_df["quantity_sold"], errors="coerce") < 0]
+            if len(neg_sales) > 0:
+                errors.append(f"sales_history.csv has {len(neg_sales)} negative quantity_sold row(s).")
+
+    if suppliers_df is not None:
+        record_counts["supplier_rows"] = int(len(suppliers_df))
+        missing = REQUIRED_SUPPLIER_COLS - set(suppliers_df.columns)
+        if missing:
+            errors.append(f"suppliers.csv missing columns: {', '.join(sorted(missing))}")
+        else:
+            if suppliers_df[list(REQUIRED_SUPPLIER_COLS)].isnull().any().any():
+                errors.append("suppliers.csv contains null values in required columns.")
+            dups = suppliers_df["supplier_id"][suppliers_df["supplier_id"].duplicated()].tolist()
+            if dups:
+                errors.append(f"suppliers.csv has duplicate supplier_id(s): {', '.join(map(str, dups[:10]))}")
+            bad_lt = suppliers_df[pd.to_numeric(suppliers_df["lead_time"], errors="coerce") <= 0]
+            if len(bad_lt) > 0:
+                errors.append(f"suppliers.csv has {len(bad_lt)} row(s) with lead_time <= 0.")
+            bad_rel = suppliers_df[
+                (pd.to_numeric(suppliers_df["reliability_score"], errors="coerce") <= 0)
+                | (pd.to_numeric(suppliers_df["reliability_score"], errors="coerce") > 1.0)
+            ]
+            if len(bad_rel) > 0:
+                warnings.append("suppliers.csv has reliability_score outside (0, 1].")
+
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "record_counts": record_counts,
+    }

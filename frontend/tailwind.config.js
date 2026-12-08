@@ -3,6 +3,9 @@ export default {
   content: ['./index.html', './src/**/*.{js,ts,jsx,tsx}'],
   theme: {
     extend: {
+      fontFamily: {
+        sans: ['Poppins', 'sans-serif'],
+      },
       colors: {
         brand: {
           50: '#eef2ff',
@@ -10,7 +13,6 @@ export default {
           500: '#6366f1',
           600: '#4f46e5',
           700: '#4338ca',
-          900: '#312e81',
         },
       },
     },
